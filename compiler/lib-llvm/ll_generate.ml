@@ -105,16 +105,17 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
       closures
       global_list
   in
-  let types =
+  let typing ~unboxed_returns =
     Typing.f
       ~global_flow_state
       ~global_flow_info
       ~fun_info
-      ~unboxed_returns:(fun _ -> false)
+      ~unboxed_returns
       ~deadcode_sentinel
       ~boxed
       p
   in
+  let types = typing ~unboxed_returns:(fun _ -> false) in
   let prog =
     { out
     ; funs = Buffer.create 1_000_000
@@ -129,10 +130,25 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
     ; fun_params = Var.Hashtbl.create 1024
     ; fun_ret = Var.Hashtbl.create 1024
     ; raising = Var.Set.empty
+    ; summaries = Var.Hashtbl.create 1024
     ; apply_arities = IntSet.empty
     ; max_arity = 1
     ; primitives = String.Hashtbl.create 128
     }
+  in
+  let set_signatures prog =
+    List.iter functions ~f:(fun (f, params, _) ->
+        (* Parameters known to be integers are values for the callers *)
+        Var.Hashtbl.replace
+          prog.fun_params
+          f
+          (List.map params ~f:(fun x ->
+               let r = local_repr prog x in
+               if repr_equal r Tag then Val else r));
+        Var.Hashtbl.replace
+          prog.fun_ret
+          f
+          (Option.value ~default:Val (type_repr (Typing.return_type prog.types f))))
   in
   List.iter functions ~f:(fun (f, params, _) ->
       let base =
@@ -141,14 +157,8 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
         | None -> ""
       in
       Var.Hashtbl.replace prog.fun_names f (Printf.sprintf "camll_f%d%s" (Var.idx f) base);
-      Var.Hashtbl.replace prog.fun_params f (List.map params ~f:(fun x -> local_repr prog x));
-      Var.Hashtbl.replace prog.fun_ret f Val;
-      prog.raising <- Var.Set.add f prog.raising;
       prog.max_arity <- max prog.max_arity (List.length params));
-  (* Parameters known to be integers are values for the callers *)
-  Var.Hashtbl.filter_map_inplace
-    (fun _ l -> Some (List.map l ~f:(fun r -> if repr_equal r Tag then Val else r)))
-    prog.fun_params;
+  set_signatures prog;
   (* The static data of the constants and the closed closures *)
   Var.Hashtbl.iter
     (fun x c -> Var.Hashtbl.replace prog.statics x (Ll_data.constant_value out c))
@@ -161,43 +171,75 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
               Var.Hashtbl.replace prog.statics g e)
       | _ -> ())
     closures;
-  (* The functions *)
-  List.iter functions ~f:(fun (f, params, cont) ->
-      let info = Var.Map.find f closures in
-      let startenv, positions = Ll_func.closure_layout info.Closure_conversion.functions in
-      let k =
-        let rec find l pos =
-          match l, pos with
-          | (g, _) :: _, pos :: _ when Var.equal g f -> pos
-          | _ :: r, _ :: rpos -> find r rpos
-          | _ -> assert false
+  (* The functions, translated a first time to find those which may raise,
+     then again with these, and the unboxed results of the others *)
+  let translate_all prog =
+    List.iter functions ~f:(fun (f, params, cont) ->
+        let info = Var.Map.find f closures in
+        let startenv, positions = Ll_func.closure_layout info.Closure_conversion.functions in
+        let k =
+          let rec find l pos =
+            match l, pos with
+            | (g, _) :: _, pos :: _ when Var.equal g f -> pos
+            | _ :: r, _ :: rpos -> find r rpos
+            | _ -> assert false
+          in
+          find info.functions positions
         in
-        find info.functions positions
-      in
-      let env =
-        List.mapi info.free_variables ~f:(fun j x -> x, Env (startenv - k + j))
-        @ List.map2 info.functions positions ~f:(fun (g, _) pos -> g, Sibling (pos - k))
-      in
-      Ll_func.translate_function
-        prog
-        ~fn:(Some f)
-        ~name:(Var.Hashtbl.find prog.fun_names f)
-        ~linkage:"internal "
-        ~tailcc:true
-        ~params:(List.combine params (Var.Hashtbl.find prog.fun_params f))
-        ~env
-        ~ret:(Var.Hashtbl.find prog.fun_ret f)
-        cont);
-  Ll_func.translate_function
-    prog
-    ~fn:None
-    ~name:"camll_program"
-    ~linkage:""
-    ~tailcc:false
-    ~params:[]
-    ~env:[]
-    ~ret:Val
-    (p.start, []);
+        let env =
+          List.mapi info.free_variables ~f:(fun j x -> x, Env (startenv - k + j))
+          @ List.map2 info.functions positions ~f:(fun (g, _) pos -> g, Sibling (pos - k))
+        in
+        Ll_func.translate_function
+          prog
+          ~fn:(Some f)
+          ~name:(Var.Hashtbl.find prog.fun_names f)
+          ~linkage:"internal "
+          ~tailcc:true
+          ~params:(List.combine params (Var.Hashtbl.find prog.fun_params f))
+          ~env
+          ~ret:(Var.Hashtbl.find prog.fun_ret f)
+          cont);
+    Ll_func.translate_function
+      prog
+      ~fn:None
+      ~name:"camll_program"
+      ~linkage:""
+      ~tailcc:false
+      ~params:[]
+      ~env:[]
+      ~ret:Val
+      (p.start, []);
+
+  in
+  translate_all prog;
+  let raising = ref Var.Set.empty in
+  Var.Hashtbl.iter
+    (fun f (self, _) -> if self then raising := Var.Set.add f !raising)
+    prog.summaries;
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    Var.Hashtbl.iter
+      (fun f (_, callees) ->
+        if (not (Var.Set.mem f !raising))
+           && Var.Set.exists (fun g -> Var.Set.mem g !raising) callees
+        then (
+          raising := Var.Set.add f !raising;
+          changed := true))
+      prog.summaries
+  done;
+  let prog =
+    { prog with
+      funs = Buffer.create 1_000_000
+    ; types = typing ~unboxed_returns:(fun f -> not (Var.Set.mem f !raising))
+    ; raising = !raising
+    ; summaries = Var.Hashtbl.create 1
+    ; apply_arities = IntSet.empty
+    }
+  in
+  set_signatures prog;
+  translate_all prog;
   (* The applications *)
   let max_apply = IntSet.fold max prog.apply_arities 0 in
   let max_arity = max prog.max_arity max_apply in

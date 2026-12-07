@@ -39,6 +39,9 @@ type prog =
   ; fun_params : repr list Var.Hashtbl.t
   ; fun_ret : repr Var.Hashtbl.t
   ; mutable raising : Var.Set.t  (** The functions which may raise *)
+  ; summaries : (bool * Var.Set.t) Var.Hashtbl.t
+        (** Whether each function raises by itself, and its known callees outside
+            any handler *)
   ; mutable apply_arities : IntSet.t  (** The [camll_applyN] used *)
   ; mutable max_arity : int
   ; primitives : int String.Hashtbl.t  (** The C primitives called, and their arity *)
@@ -77,6 +80,10 @@ type fctx =
   ; handlers : string Addr.Hashtbl.t  (** Of the blocks ending with a Pushtrap *)
   ; phis : phi list String.Hashtbl.t  (** By LLVM block *)
   ; mutable position : Parse_info.t option
+  ; mutable raises_self : bool
+        (** The function may return an exception result by itself *)
+  ; mutable callees : Var.Set.t
+        (** The known functions called outside any handler: it raises if they do *)
   }
 
 let block_label pc = Printf.sprintf "L%d" pc

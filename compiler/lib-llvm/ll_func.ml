@@ -214,6 +214,9 @@ let translate_instr ctx traps i =
   | Let (x, e) -> (
       match e with
       | Apply { f; args; exact } ->
+          (match callee ctx x ~f ~exact with
+          | Known g when List.is_empty traps -> ctx.callees <- Var.Set.add g ctx.callees
+          | Known _ | Unknown -> ());
           let ret, raises, call = apply ctx x ~f ~args ~exact in
           let r = ins ctx.b "call %s" call in
           if raises && repr_equal ret Val then check_exn ctx traps r;
@@ -353,6 +356,9 @@ let translate_block ctx pc =
   match tail_call ctx block traps with
   | Some (body, x, f, args, exact) -> (
       List.iter body ~f:(fun i -> translate_instr ctx traps i);
+      (match callee ctx x ~f ~exact with
+      | Known g -> ctx.callees <- Var.Set.add g ctx.callees
+      | Unknown -> ctx.raises_self <- true);
       let ret, raises, call = apply ctx x ~f ~args ~exact in
       if repr_equal ret ctx.ret
       then (
@@ -416,6 +422,8 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
     ; handlers = Addr.Hashtbl.create 4
     ; phis = String.Hashtbl.create 16
     ; position = None
+    ; raises_self = false
+    ; callees = Var.Set.empty
     }
   in
   List.iter env ~f:(fun (x, loc) -> Var.Hashtbl.replace ctx.locations x loc);
@@ -486,6 +494,7 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
                       (List.map (List.rev incoming) ~f:(fun (v, pred) ->
                            Printf.sprintf "[ %s, %%%s ]" v pred))))))
     ctx.phis;
+  Option.iter fn ~f:(fun f -> Var.Hashtbl.replace p.summaries f (ctx.raises_self, ctx.callees));
   let buf = p.funs in
   Printf.bprintf
     buf

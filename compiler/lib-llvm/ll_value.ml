@@ -181,6 +181,7 @@ let return_value ctx r v =
 
 (* Raise the exception [exn] (a value) *)
 let raise_exn ctx traps exn =
+  if List.is_empty traps then ctx.raises_self <- true;
   match traps with
   | [] ->
       if repr_equal ctx.ret Val
@@ -199,6 +200,7 @@ let raise_exn ctx traps exn =
 
 (* Check whether [r] is an exception result, and raise it then *)
 let check_exn ctx traps r =
+  if List.is_empty traps then ctx.raises_self <- true;
   let ri = to_int ctx.b r in
   let c = ins ctx.b "icmp eq i64 %s, 2" (ins ctx.b "and i64 %s, 3" ri) in
   let x = fresh_label ctx.b "X" in
