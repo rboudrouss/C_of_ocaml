@@ -122,6 +122,8 @@ module Param : sig
 
   val inlining_limit : unit -> int
 
+  val trivial_function_size : unit -> int
+
   val tailcall_max_depth : unit -> int
 
   val constant_max_depth : unit -> int
