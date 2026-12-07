@@ -126,6 +126,95 @@ let bytes_access_check ctx traps s i width =
 
 let byte_addr ctx s i = ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 %s" s i
 
+(* Bigarrays whose kind and layout are known: direct accesses, the
+   primitive of the runtime raising when an index is out of bounds *)
+let bigarray_element (kind : Optimization_hint.Bigarray.kind) =
+  (* The LLVM type of the elements, their representation, and the
+     conversions from and to it *)
+  match kind with
+  | Float32 -> "float", Dbl, `Fext
+  | Float64 -> "double", Dbl, `Same
+  | Int8_signed -> "i8", Tag, `Sint
+  | Int8_unsigned -> "i8", Tag, `Uint
+  | Int16_signed -> "i16", Tag, `Sint
+  | Int16_unsigned -> "i16", Tag, `Uint
+  | Int32 -> "i32", I32, `Same
+  | Int64 -> "i64", I64, `Same
+  | Int -> "i64", Tag, `Sint
+  | Nativeint -> "i64", Nat, `Same
+  | Float16 | Float32_t | Complex32 | Complex64 -> assert false
+
+let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Bigarray.t) =
+  let b = ctx.b in
+  let n = List.length args in
+  let get = Char.equal name.[8] 'g' in
+  let dims = if get then n - 1 else n - 2 in
+  let t, r, conv = bigarray_element ba.kind in
+  let vals = List.map args ~f:(fun a -> a.get Val) in
+  let v = List.hd vals in
+  let stored =
+    if get
+    then None
+    else
+      let a = List.nth args (n - 1) in
+      Some (a.get r)
+  in
+  (* struct caml_ba_array: data, num_dims, flags, proxy, dim[] *)
+  let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, i64 %d" v (8 + (8 * i)) in
+  let data = ins b "load ptr, ptr addrspace(1) %s" (field 0) in
+  let ok = ref (ins b "icmp eq i64 %s, %d" (ins b "load i64, ptr addrspace(1) %s" (field 1)) dims) in
+  let idx = List.init ~len:dims ~f:(fun d -> untag b ((List.nth args (d + 1)).get Tag)) in
+  let dim d = ins b "load i64, ptr addrspace(1) %s" (field (4 + d)) in
+  let ofs =
+    let order = List.init ~len:dims ~f:(fun d -> d) in
+    let order = if Poly.equal ba.layout Optimization_hint.Bigarray.C then order else List.rev order in
+    List.fold_left order ~init:"0" ~f:(fun acc d ->
+        let i = List.nth idx d in
+        let i =
+          if Poly.equal ba.layout Optimization_hint.Bigarray.C then i else ins b "sub i64 %s, 1" i
+        in
+        let dd = dim d in
+        ok := ins b "and i1 %s, %s" !ok (ins b "icmp ult i64 %s, %s" i dd);
+        ins b "add i64 %s, %s" (ins b "mul i64 %s, %s" acc dd) i)
+  in
+  let fast = fresh_label b "B" and slow = fresh_label b "B" and join = fresh_label b "B" in
+  emitf b "br i1 %s, label %%%s, label %%%s, %s" !ok fast slow likely;
+  switch_to b fast;
+  let addr = ins b "getelementptr %s, ptr %s, i64 %s" t data ofs in
+  let fast_result =
+    if get
+    then
+      let x = ins b "load %s, ptr %s" t addr in
+      match conv with
+      | `Same -> x
+      | `Fext -> ins b "fpext float %s to double" x
+      | `Sint -> tag_int b (if String.equal t "i64" then x else ins b "sext %s %s to i64" t x)
+      | `Uint -> tag_int b (ins b "zext %s %s to i64" t x)
+    else (
+      let x = Option.get stored in
+      let x =
+        match conv with
+        | `Same -> x
+        | `Fext -> ins b "fptrunc double %s to float" x
+        | `Sint | `Uint ->
+            let u = untag b x in
+            if String.equal t "i64" then u else ins b "trunc i64 %s to %s" u t
+      in
+      emitf b "store %s %s, ptr %s" t x addr;
+      val_unit)
+  in
+  let fast_label = current_label b in
+  emitf b "br label %%%s" join;
+  switch_to b slow;
+  let res = ccall ctx traps name vals in
+  let slow_result = if get then convert ctx ~from:Val ~into:r res else val_unit in
+  let slow_label = current_label b in
+  emitf b "br label %%%s" join;
+  switch_to b join;
+  let rr = if get then r else Val in
+  ( rr
+  , ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" (lltype rr) fast_result fast_label slow_result slow_label )
+
 let noraise_primitives = C_primitives.noraise_primitives
 
 let nogc_primitives = C_primitives.nogc_primitives
@@ -415,6 +504,33 @@ let primitive ctx traps name (args : arg list) : repr * string =
               bytes_access_check ctx traps s i 2;
               emitf b "store i16 %s, ptr addrspace(1) %s, align 1" v (byte_addr ctx s i);
               Val, val_unit
+          | ( ( "caml_ba_get_1"
+              | "caml_ba_get_2"
+              | "caml_ba_get_3"
+              | "caml_ba_set_1"
+              | "caml_ba_set_2"
+              | "caml_ba_set_3" )
+            , _ )
+            when Option.is_some (Typing.specialized_bigarray (List.hd args).typ) ->
+              bigarray_access ctx traps name args
+                (Option.get (Typing.specialized_bigarray (List.hd args).typ))
+          | ("caml_ba_dim_1" | "caml_ba_dim_2" | "caml_ba_dim_3"), 1 ->
+              let d = Char.code name.[String.length name - 1] - Char.code '1' in
+              let v = arg Val 0 in
+              let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, i64 %d" v (8 + (8 * i)) in
+              let nd = ins b "load i64, ptr addrspace(1) %s" (field 1) in
+              let fast = fresh_label b "B" and slow = fresh_label b "B" and join = fresh_label b "B" in
+              emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp sgt i64 %s, %d" nd d) fast slow likely;
+              switch_to b fast;
+              let x = tag_int b (ins b "load i64, ptr addrspace(1) %s" (field (4 + d))) in
+              let fl = current_label b in
+              emitf b "br label %%%s" join;
+              switch_to b slow;
+              let y = to_int b (ccall ctx traps name [ v ]) in
+              let sl = current_label b in
+              emitf b "br label %%%s" join;
+              switch_to b join;
+              Tag, ins b "phi i64 [ %s, %%%s ], [ %s, %%%s ]" x fl y sl
           | "%identity", 1 -> Val, arg Val 0
           | ("caml_bytes_of_string" | "caml_string_of_bytes"), 1 -> Val, arg Val 0
           | "%int_add", 2 -> int_op (fun a c -> ins b "sub i64 %s, 1" (ins b "add i64 %s, %s" a c))
