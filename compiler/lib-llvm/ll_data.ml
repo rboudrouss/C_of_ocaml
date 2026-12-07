@@ -31,6 +31,7 @@ type output =
   ; constants : (constant * string) list Int.Hashtbl.t
         (** The expression (of type [vt]) of each constant emitted *)
   ; decls : string String.Hashtbl.t  (** External functions declared *)
+  ; locations : string String.Hashtbl.t  (** Locations of backtraces, by contents *)
   ; mutable count : int
   }
 
@@ -39,6 +40,7 @@ let create () =
   ; static_names = String.Hashtbl.create 1024
   ; constants = Int.Hashtbl.create 1024
   ; decls = String.Hashtbl.create 256
+  ; locations = String.Hashtbl.create 256
   ; count = 0
   }
 
@@ -200,3 +202,49 @@ let constant_repr out c r =
       match r with
       | Dbl -> "0.0"
       | _ -> "0")
+
+(* The location of a raise or of a call, for the backtraces: a [struct
+   camll_location] of the runtime *)
+let location out (pi : Parse_info.t) ~fun_name ~is_raise =
+  let file =
+    match pi.name, pi.src with
+    | Some n, _ | None, Some n -> n
+    | None, None -> "_none_"
+  in
+  (* As in native code: the module, then the function *)
+  let defname =
+    let m = String.capitalize_ascii (Filename.remove_extension (Filename.basename file)) in
+    match fun_name with
+    | Some f -> m ^ "." ^ f
+    | None -> m
+  in
+  let key = Printf.sprintf "%s\000%s\000%d\000%d\000%b" file defname pi.line pi.col is_raise in
+  match String.Hashtbl.find_opt out.locations key with
+  | Some name -> name
+  | None ->
+      out.count <- out.count + 1;
+      let name = Printf.sprintf "camll_l%d" out.count in
+      let str s =
+        out.count <- out.count + 1;
+        let n = Printf.sprintf "camll_s%d" out.count in
+        Printf.bprintf
+          out.data
+          "@%s = private unnamed_addr constant [%d x i8] %s\n"
+          n
+          (String.length s + 1)
+          (llstring (s ^ "\000"));
+        n
+      in
+      let f = str file and d = str defname in
+      Printf.bprintf
+        out.data
+        "@%s = internal constant { ptr, ptr, i32, i32, i32, i32 } { ptr @%s, ptr @%s, i32 %d, i32 %d, i32 %d, i32 %d }\n"
+        name
+        f
+        d
+        pi.line
+        pi.col
+        pi.col
+        (if is_raise then 1 else 0);
+      String.Hashtbl.add out.locations key name;
+      name

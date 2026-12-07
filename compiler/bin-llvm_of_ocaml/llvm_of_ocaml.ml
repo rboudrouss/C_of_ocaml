@@ -266,6 +266,9 @@ let compile ~input_file ~profile =
   let sections = read_sections ic in
   seek_in ic 0;
   let debug = Parse_bytecode.has_debug_section ic in
+  (* Backtraces with locations when the bytecode has debug events (ocamlc
+     -g) *)
+  if debug then Config.Flag.enable "debuginfo";
   seek_in ic 0;
   ignore (Parse_bytecode.from_channel ic);
   seek_in ic 0;
@@ -290,6 +293,7 @@ let compile ~input_file ~profile =
       p
       ~global_flow_data
       ~deadcode_sentinel:optimized.deadcode_sentinel
+      ~debug_info:debug
       closures
   in
   if times () then Format.eprintf "  code generation: %a@." Timer.print t;

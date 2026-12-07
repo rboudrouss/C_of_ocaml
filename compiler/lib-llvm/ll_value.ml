@@ -198,6 +198,31 @@ let raise_exn ctx traps exn =
         (current_label ctx.b);
       emitf ctx.b "br label %%%s" handler
 
+(* Backtraces: an exception is raised, or goes through a call, at the last
+   debug event *)
+let backtrace ctx kind =
+  match ctx.position with
+  | Some pi when ctx.p.debug_info -> (
+      let fun_name =
+        match ctx.fn with
+        | Some f -> Var.get_name f
+        | None -> None
+      in
+      match kind with
+      | `Call ->
+          let l = Ll_data.location ctx.p.out pi ~fun_name ~is_raise:false in
+          emitf ctx.b "call void @camll_bt_call(ptr @%s) %s" l leaf
+      | `Raise (exn, reraise) ->
+          let l = Ll_data.location ctx.p.out pi ~fun_name ~is_raise:true in
+          emitf
+            ctx.b
+            "call void @camll_bt_raise(ptr addrspace(1) %s, ptr @%s, i32 %d) %s"
+            exn
+            l
+            (if reraise then 1 else 0)
+            leaf)
+  | Some _ | None -> ()
+
 (* Check whether [r] is an exception result, and raise it then *)
 let check_exn ctx traps r =
   if List.is_empty traps then ctx.raises_self <- true;
@@ -207,6 +232,7 @@ let check_exn ctx traps r =
   let n = fresh_label ctx.b "N" in
   emitf ctx.b "br i1 %s, label %%%s, label %%%s, %s" c x n unlikely;
   switch_to ctx.b x;
+  backtrace ctx `Call;
   (match traps with
   | [] when repr_equal ctx.ret Val -> return_value ctx Val r
   | _ -> raise_exn ctx traps (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 -2" r));

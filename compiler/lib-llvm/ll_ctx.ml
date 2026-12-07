@@ -45,6 +45,7 @@ type prog =
   ; mutable apply_arities : IntSet.t  (** The [camll_applyN] used *)
   ; mutable max_arity : int
   ; primitives : int String.Hashtbl.t  (** The C primitives called, and their arity *)
+  ; debug_info : bool  (** Record backtraces *)
   ; polling : bool
         (** The program uses threads, domains or Gc.Memprof: the loops and the
             functions making tail calls poll *)

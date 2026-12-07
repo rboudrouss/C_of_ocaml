@@ -330,7 +330,13 @@ let translate_instr ctx traps i =
 let translate_last ctx pc traps last =
   match last with
   | Return x -> return_value ctx ctx.ret (as_repr ctx ctx.ret x)
-  | Raise (x, _) -> raise_exn ctx traps (as_val ctx x)
+  | Raise (x, kind) ->
+      let exn = as_val ctx x in
+      (match kind with
+      | `Normal -> backtrace ctx (`Raise (exn, false))
+      | `Reraise -> backtrace ctx (`Raise (exn, true))
+      | `Notrace -> ());
+      raise_exn ctx traps exn
   | Stop -> return_value ctx Val val_unit
   | Branch cont | Poptrap cont -> branch ctx cont
   | Cond (x, c1, c2) ->

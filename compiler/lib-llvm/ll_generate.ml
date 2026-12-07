@@ -41,7 +41,7 @@ let datalayout () =
   | Some "aarch64" -> "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-ni:1"
   | _ -> "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128-ni:1"
 
-let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
+let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   let global_flow_state, global_flow_info = global_flow_data in
   let out = Ll_data.create () in
   (* Toplevel values in globals: they are no longer free variables of the
@@ -135,6 +135,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
     ; apply_arities = IntSet.empty
     ; max_arity = 1
     ; primitives = String.Hashtbl.create 128
+    ; debug_info
     ; polling = C_frame.uses_threads p || C_frame.uses_memprof p
     }
   in

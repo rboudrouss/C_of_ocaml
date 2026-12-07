@@ -179,6 +179,8 @@ declare ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr a
 declare ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_poll()
+declare void @camll_bt_call(ptr)
+declare void @camll_bt_raise(ptr addrspace(1), ptr, i32)
 declare ptr addrspace(1) @camll_raise_stack_overflow()
 declare void @camll_fatal_stack_overflow() noreturn
 declare i64 @llvm.read_register.i64(metadata)

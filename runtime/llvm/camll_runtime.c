@@ -1737,6 +1737,18 @@ void camll_backtrace_call(const struct camll_location *loc)
   camll_backtrace_add(loc);
 }
 
+/* From the generated code (compiled with debug information): an
+   exception is raised, or goes through a call */
+void camll_bt_raise(value exn, const struct camll_location *loc, int reraise)
+{
+  if (Caml_state->backtrace_active) camll_backtrace_raise(exn, loc, reraise);
+}
+
+void camll_bt_call(const struct camll_location *loc)
+{
+  if (Caml_state->backtrace_active) camll_backtrace_call(loc);
+}
+
 int caml_debug_info_available(void) { return 1; }
 
 int caml_debug_info_status(void) { return 1; }
