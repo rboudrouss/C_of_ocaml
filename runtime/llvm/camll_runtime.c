@@ -44,6 +44,7 @@
      environment), with the native code pointers of the functions, which
      take their arguments then their closure. */
 
+#define _GNU_SOURCE
 #define CAML_INTERNALS
 #define CAML_NAME_SPACE
 #include <stdio.h>
@@ -141,6 +142,7 @@ struct camll_fiber {
   struct caml__roots_block *local_roots;
   struct caml_exception_context *external_raise;
   char *stack;              /* Its native stack ([NULL]: the main one) */
+  uintptr_t stack_limit;
   size_t stack_size;
   int64_t id;
   struct camll_fiber *next_free;
@@ -148,6 +150,14 @@ struct camll_fiber {
 
 /* The fiber running on this thread */
 _Thread_local struct camll_fiber *camll_running = NULL;
+
+/* The functions of generated code which may grow the stack raise
+   Stack_overflow when the stack pointer goes below this limit (0 for the
+   threads whose stack is not known) */
+_Thread_local uintptr_t camll_stack_limit = 0;
+
+/* What is left of the stack below the limit, for the C code */
+#define CAMLL_STACK_RESERVE ((uintptr_t)256 << 10)
 
 /* The arguments of a call of an OCaml function after the fifth one (see
    Ll_ir.pass_args): never on the stack */
@@ -159,10 +169,24 @@ _Thread_local int64_t camll_args[256];
 static _Thread_local value camll_async_exn = Val_unit;
 
 /* The threads which run OCaml code start in a callback */
+static void camll_thread_start(void)
+{
+  pthread_attr_t attr;
+  camll_running = (struct camll_fiber *)Caml_state->current_stack;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *addr;
+    size_t size;
+    if (pthread_attr_getstack(&attr, &addr, &size) == 0
+        && size > 2 * CAMLL_STACK_RESERVE)
+      camll_stack_limit = (uintptr_t)addr + CAMLL_STACK_RESERVE;
+    pthread_attr_destroy(&attr);
+  }
+  camll_running->stack_limit = camll_stack_limit;
+}
+
 static inline void camll_thread_check(void)
 {
-  if (CAMLL_UNLIKELY(camll_running == NULL))
-    camll_running = (struct camll_fiber *)Caml_state->current_stack;
+  if (CAMLL_UNLIKELY(camll_running == NULL)) camll_thread_start();
 }
 
 /****************************************************************/
@@ -662,6 +686,14 @@ value camll_raise_stack_overflow(void)
   return Make_exception_result(Field(caml_global_data, STACK_OVERFLOW_EXN));
 }
 
+/* An overflow in a function which cannot raise: ends the program as an
+   uncaught exception */
+void camll_fatal_stack_overflow(void)
+{
+  camll_stack_limit = 0;
+  caml_fatal_uncaught_exception(Field(caml_global_data, STACK_OVERFLOW_EXN));
+}
+
 
 /* The exception [exn] of the global data with a string argument, as
    raised by [caml_raise_with_string] */
@@ -940,29 +972,36 @@ value camll_get_cached_method(value obj, value tag, value cache_id)
 /* Applications */
 
 /* The closure of a partial application: the code pointer of the arity
-   left, the closure info, then the function and the arguments given */
+   left, the closure info, the code pointer again if this arity is 2 or
+   more (as in native code), then the function and the arguments given */
 value camll_make_pap(value f, intnat n, value *args)
 {
   CAMLparam1(f);
   CAMLlocal1(r);
   int arity = Arity_closinfo(Closinfo_val(f));
-  mlsize_t wosize = 3 + n;
-  if (arity - n > camll_max_arity)
-    caml_fatal_error("llvm_of_ocaml: partial application of arity %d",
-                     (int)(arity - n));
+  int left = arity - n;
+  int start = 2;
+  mlsize_t wosize = start + 1 + n;
+  value code;
+  if (left > camll_max_arity)
+    caml_fatal_error("llvm_of_ocaml: partial application of arity %d", left);
+  code = camll_pap_code[left];
   /* [args] are roots of the caller */
   if (wosize <= Max_young_wosize) {
     r = caml_alloc_small(wosize, Closure_tag);
-    Field(r, 0) = camll_pap_code[arity - n];
-    Field(r, 1) = Make_closinfo(arity - n, 2);
-    Field(r, 2) = f;
-    for (int i = 0; i < n; i++) Field(r, 3 + i) = args[i];
+    Field(r, 0) = code;
+    Field(r, 1) = Make_closinfo(left, start);
+    if (start == 3) Field(r, 2) = code;
+    Field(r, start) = f;
+    for (int i = 0; i < n; i++) Field(r, start + 1 + i) = args[i];
   } else {
     r = camll_alloc_shr(wosize, Closure_tag);
-    Field(r, 0) = camll_pap_code[arity - n];
-    Field(r, 1) = Make_closinfo(arity - n, 2);
-    caml_initialize(&Field(r, 2), f);
-    for (int i = 0; i < n; i++) caml_initialize(&Field(r, 3 + i), args[i]);
+    Field(r, 0) = code;
+    Field(r, 1) = Make_closinfo(left, start);
+    if (start == 3) Field(r, 2) = code;
+    caml_initialize(&Field(r, start), f);
+    for (int i = 0; i < n; i++)
+      caml_initialize(&Field(r, start + 1 + i), args[i]);
   }
   CAMLreturn(r);
 }
@@ -1121,6 +1160,7 @@ static void camll_switch_to(struct camll_fiber *to)
   from->local_roots = Caml_state->local_roots;
   from->external_raise = Caml_state->external_raise;
   camll_running = to;
+  camll_stack_limit = to->stack_limit;
   Caml_state->current_stack = (struct stack_info *)to;
   Caml_state->local_roots = to->local_roots;
   Caml_state->external_raise = to->external_raise;
@@ -1173,6 +1213,7 @@ static struct camll_fiber *camll_new_fiber(void)
     mprotect(stack, 4096, PROT_NONE);
     f->stack = stack;
     f->stack_size = CAMLL_FIBER_STACK_SIZE;
+    f->stack_limit = (uintptr_t)stack + CAMLL_STACK_RESERVE;
     /* The first switch to the fiber returns to [camll_fiber_main] */
     top = stack + CAMLL_FIBER_STACK_SIZE;
     top -= 2 * sizeof(void *);
@@ -2017,9 +2058,6 @@ value camll_register_unit(const char *name, value v)
    fibers of OCaml 5 (OCAMLRUNPARAM=l, 128M words by default), reserved
    but not committed: the system stack is often limited to 8 MB, whereas
    OCaml programs may recurse deeply (List.map...) */
-#ifndef CAMLL_STACK_SIZE
-#define CAMLL_STACK_SIZE ((size_t)1 << 30)
-#endif
 
 void camll_run_on_stack(void (*f)(void *), void *arg, char *stack_top);
 
@@ -2059,7 +2097,8 @@ static void camll_run_program(void *arg)
 {
   struct camll_link link;
   value res;
-  (void)arg;
+  camll_stack_limit = (uintptr_t)arg;
+  camll_running->stack_limit = camll_stack_limit;
   CAMLL_ENTER(link);
   res = camll_program();
   CAMLL_LEAVE(link);
@@ -2071,7 +2110,7 @@ void camll_main(char **argv)
 {
   char_os *exe_name, *proc_self_exe;
   char *stack;
-  size_t stack_size = CAMLL_STACK_SIZE;
+  size_t stack_size;
 
   caml_parse_ocamlrunparam();
   if (!caml_startup_aux(0)) return;
@@ -2096,6 +2135,10 @@ void camll_main(char **argv)
   (void)proc_self_exe;
   caml_sys_init(exe_name, argv);
 #endif
+  /* As large as the stack of the fibers of OCaml (OCAMLRUNPARAM=l) */
+  stack_size = atomic_load(&caml_max_stack_wsize) * sizeof(value);
+  if (stack_size < 4 * CAMLL_STACK_RESERVE) stack_size = 4 * CAMLL_STACK_RESERVE;
+  stack_size = (stack_size + 4095) & ~(size_t)4095;
   stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1,
                0);
@@ -2103,7 +2146,8 @@ void camll_main(char **argv)
     caml_fatal_error("llvm_of_ocaml: cannot allocate the stack");
   /* A guard page */
   mprotect(stack, 4096, PROT_NONE);
-  camll_run_on_stack(camll_run_program, NULL, stack + stack_size);
+  camll_run_on_stack(camll_run_program, stack + CAMLL_STACK_RESERVE,
+                     stack + stack_size);
 }
 
 #ifndef CAMLL_NO_MAIN

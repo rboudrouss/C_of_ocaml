@@ -30,10 +30,10 @@ open! Ll_prim
 (* Closures *)
 
 (* The start of the environment, and the position of the code pointer of
-   each function. In a closure with several functions, a function of arity 2
-   or more takes three words, as in native code. *)
+   each function: two words each (its code pointer and its closure info), as
+   in bytecode *)
 let closure_layout functions =
-  let size arity = if List.length functions > 1 && arity >= 2 then 3 else 2 in
+  let size _ = 2 in
   let rec layout pos l =
     match l with
     | [] -> assert false
@@ -52,14 +52,8 @@ let closure_prefix p functions =
   let startenv, positions = closure_layout functions in
   List.concat
     (List.map2 functions positions ~f:(fun (g, arity) pos ->
-         let code =
-           [ Ll_data.Pointer ("@" ^ Var.Hashtbl.find p.fun_names g)
-           ; Ll_data.Word (closinfo ~arity ~delta:(startenv - pos))
-           ]
-         in
-         let code =
-           if List.length functions > 1 && arity >= 2 then code @ [ Ll_data.Word 1L ] else code
-         in
+         let fn = Ll_data.Pointer ("@" ^ Var.Hashtbl.find p.fun_names g) in
+         let code = [ fn; Ll_data.Word (closinfo ~arity ~delta:(startenv - pos)) ] in
          if pos = 0
          then code
          else
@@ -233,6 +227,26 @@ let poll ctx traps =
   emitf b "br label %%%s" n;
   switch_to b n
 
+(* The stack check before the calls which may grow the stack: raises
+   Stack_overflow when the stack pointer goes below the limit of the
+   fiber *)
+let check_stack ctx traps =
+  let b = ctx.b in
+  let sp = ins b "call i64 @llvm.read_register.i64(metadata !7)" in
+  let lim = ins b "load i64, ptr @camll_stack_limit" in
+  let o = fresh_label b "O" and n = fresh_label b "N" in
+  emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp ult i64 %s, %s" sp lim) o n unlikely;
+  switch_to b o;
+  if repr_equal ctx.ret Val || not (List.is_empty traps)
+  then (
+    let r = ins b "call ptr addrspace(1) @camll_raise_stack_overflow()" in
+    check_exn ctx traps r;
+    emit b "unreachable")
+  else (
+    emit b "call void @camll_fatal_stack_overflow()";
+    emit b "unreachable");
+  switch_to b n
+
 (* Instructions *)
 
 let translate_instr ctx traps i =
@@ -370,6 +384,15 @@ let translate_block ctx pc =
       | None, _ -> Var.Hashtbl.replace ctx.values x (local_name x));
   let traps = Addr.Hashtbl.find ctx.traps pc in
   if ctx.p.polling && Addr.Hashtbl.mem ctx.loop_headers pc then poll ctx traps;
+  (let tail = tail_call ctx block traps in
+   if
+     List.exists block.body ~f:(fun i ->
+         match i, tail with
+         | Let (x, Apply _), Some (_, x', _, _, _) -> not (Var.equal x x')
+         | Let (_, Apply _), None -> true
+         | Let (_, Prim (Extern (name, _), _)), _ -> is_effect_primitive name
+         | _ -> false)
+   then check_stack ctx traps);
   let rec strip_events l =
     match l with
     | Event _ :: r -> strip_events r

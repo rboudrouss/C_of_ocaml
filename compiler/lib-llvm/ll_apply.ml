@@ -94,8 +94,9 @@ let pap buf ~max_arity m =
   let b = create () in
   let args = args_list m "%a" in
   let ptext = params b m (vt, "%self") in
-  let f = load_field b "%self" 2 in
-  let n = ins b "sub i64 %s, 3" (wosize b "%self") in
+  let start = 2 in
+  let f = load_field b "%self" start in
+  let n = ins b "sub i64 %s, %d" (wosize b "%self") (start + 1) in
   let cases = List.init ~len:(max_arity - m) ~f:(fun k -> k + 1) in
   emitf
     b
@@ -104,7 +105,7 @@ let pap buf ~max_arity m =
     (String.concat ~sep:" " (List.map cases ~f:(fun k -> Printf.sprintf "i64 %d, label %%n%d" k k)));
   List.iter cases ~f:(fun k ->
       switch_to b (Printf.sprintf "n%d" k);
-      let given = List.init ~len:k ~f:(fun i -> load_field b "%self" (3 + i)) in
+      let given = List.init ~len:k ~f:(fun i -> load_field b "%self" (start + 1 + i)) in
       let code = ins b "load ptr, ptr addrspace(1) %s" f in
       let r =
         ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed (given @ args)) (vt, f))
@@ -148,6 +149,7 @@ declare i64 @llvm.bswap.i64(i64)
 @caml_state = external thread_local(initialexec) global ptr
 @camll_args = external thread_local(initialexec) global [256 x i64]
 @camll_running = external thread_local(initialexec) global ptr
+@camll_stack_limit = external thread_local(initialexec) global i64
 @camll_msg_n = external thread_local(initialexec) global i64
 @camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]
 @caml_global_data = external global ptr addrspace(1)
@@ -175,6 +177,9 @@ declare ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr a
 declare ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_poll()
+declare ptr addrspace(1) @camll_raise_stack_overflow()
+declare void @camll_fatal_stack_overflow() noreturn
+declare i64 @llvm.read_register.i64(metadata)
 declare ptr addrspace(1) @camll_apply_slow(ptr addrspace(1), i64, ptr)
 declare ptr addrspace(1) @camll_string_concat(ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_format_int(ptr addrspace(1), ptr addrspace(1))
@@ -283,4 +288,5 @@ attributes #4 = { nounwind willreturn allockind("alloc") "alloc-family"="camll" 
 !4 = !{!3, !3, i64 0}
 !5 = !{!"bigarray", !2, i64 0}
 !6 = !{!5, !5, i64 0}
+!7 = !{!"rsp\00"}
 |}
