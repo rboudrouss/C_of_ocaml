@@ -171,6 +171,39 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
               Var.Hashtbl.replace prog.statics g e)
       | _ -> ())
     closures;
+  (* The values of predefined exceptions (the only constants of tag
+     [Object_tag]) with constant arguments, such as [Failure "..."]: static
+     data, as with flambda. Their arguments are immutable. *)
+  let static_fields = Var.Hashtbl.create 1024 in
+  Var.Hashtbl.iter
+    (fun x c -> Var.Hashtbl.replace static_fields x (Ll_data.constant_field out c))
+    constants;
+  let exceptions = Var.Hashtbl.create 16 in
+  Var.Hashtbl.iter
+    (fun x c ->
+      match c with
+      | Tuple (248, _, _, _) -> Var.Hashtbl.replace exceptions x ()
+      | _ -> ())
+    constants;
+  Addr.Map.iter
+    (fun _ (block : Code.block) ->
+      List.iter block.body ~f:(fun i ->
+          match i with
+          | Let (x, Block (0, a, _, _, _))
+            when Array.length a >= 1
+                 && Var.Hashtbl.mem exceptions a.(0)
+                 && Array.for_all a ~f:(fun y -> Var.Hashtbl.mem static_fields y)
+                 && not (Var.Hashtbl.mem assigned x) ->
+              let name =
+                Ll_data.static_block
+                  out
+                  ~constant:true
+                  ~tag:0
+                  (Array.to_list (Array.map a ~f:(fun y -> Var.Hashtbl.find static_fields y)))
+              in
+              Var.Hashtbl.replace prog.statics x (Ll_data.static_value name)
+          | _ -> ()))
+    p.blocks;
   (* The functions, translated a first time to find those which may raise,
      then again with these, and the unboxed results of the others *)
   let translate_all prog =

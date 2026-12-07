@@ -88,15 +88,16 @@ type fctx =
 
 let block_label pc = Printf.sprintf "L%d" pc
 
+(* Static data first: a constant may also be held by a global *)
 let location ctx x =
-  match Var.Hashtbl.find_opt ctx.locations x with
-  | Some _ as l -> l
+  match Var.Hashtbl.find_opt ctx.p.statics x with
+  | Some e -> Some (Static e)
   | None -> (
-      match Var.Hashtbl.find_opt ctx.p.globals x with
-      | Some g -> Some (Global g)
+      match Var.Hashtbl.find_opt ctx.locations x with
+      | Some _ as l -> l
       | None -> (
-          match Var.Hashtbl.find_opt ctx.p.statics x with
-          | Some e -> Some (Static e)
+          match Var.Hashtbl.find_opt ctx.p.globals x with
+          | Some g -> Some (Global g)
           | None -> None))
 
 let type_repr (t : Typing.typ) =

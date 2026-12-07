@@ -231,6 +231,7 @@ let translate_instr ctx traps i =
           let r = ins ctx.b "call %s" call in
           if raises && repr_equal ret Val then check_exn ctx traps r;
           define ctx x ret r
+      | Block _ when Var.Hashtbl.mem ctx.p.statics x -> ()
       | Block (tag, a, _, _, _) ->
           let n = Array.length a in
           if n = 0
@@ -251,6 +252,7 @@ let translate_instr ctx traps i =
       | Field (y, i, Float) ->
           define ctx x Dbl (ins ctx.b "load double, ptr addrspace(1) %s" (field_addr ctx.b (as_val ctx y) i))
       | Closure _ -> translate_closure ctx x
+      | Constant _ when Var.Hashtbl.mem ctx.p.statics x && repr_equal (local_repr ctx.p x) Val -> ()
       | Constant c ->
           let r = var_repr ctx x in
           define ctx x r (Ll_data.constant_repr ctx.p.out c r)
