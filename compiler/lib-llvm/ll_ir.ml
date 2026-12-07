@@ -179,7 +179,7 @@ let store_field b v i x =
    runtime only) are never written by the stores of the code *)
 let tbaa_header = "!tbaa !4"
 
-let tbaa_bigarray = "!tbaa !6"
+let tbaa_bigarray = "!tbaa !6, !invariant.load !8"
 
 let header b v =
   ins
@@ -188,7 +188,17 @@ let header b v =
     (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
     tbaa_header
 
-let wosize b v = ins b "lshr i64 %s, 10" (header b v)
+(* The size of a block never changes (unlike its color, or the tag of a lazy
+   value): its load can be moved out of the loops *)
+let wosize b v =
+  let h =
+    ins
+      b
+      "load i64, ptr addrspace(1) %s, %s, !invariant.load !8"
+      (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
+      tbaa_header
+  in
+  ins b "lshr i64 %s, 10" h
 
 let tag b v = ins b "and i64 %s, 255" (header b v)
 
