@@ -144,6 +144,69 @@ let apply ctx x ~f ~args ~exact =
         ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
         Val, true, Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args ctx.b args (vt, fv)))
 
+(* Effect handlers: the runtime switches fibers, then returns the closure to
+   call ([camll_msg_n] arguments in [camll_msg]), a handler (with 1 or 3
+   arguments) or the function resuming a continuation (1 argument). The
+   call is a tail call when the primitive is in tail position. *)
+let is_effect_primitive name =
+  match name with
+  | "%resume" | "%perform" | "%reperform" -> true
+  | _ -> false
+
+let effect_call ctx traps name args ~tail =
+  let b = ctx.b in
+  let args = List.map args ~f:(fun a -> (prim_arg ctx a).get Val) in
+  let fn =
+    match name with
+    | "%resume" -> "camll_resume"
+    | "%perform" -> "camll_perform"
+    | _ -> "camll_reperform"
+  in
+  record_sp ctx;
+  let h =
+    ins b "call ptr addrspace(1) @%s(%s)" fn (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+  in
+  check_exn ctx traps h;
+  let msg i = ins b "load ptr addrspace(1), ptr getelementptr inbounds ([3 x ptr addrspace(1)], ptr @camll_msg, i64 0, i64 %d)" i in
+  let call n =
+    ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
+    let a = List.init ~len:n ~f:msg in
+    let text = Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args b (List.map a ~f:(fun v -> vt, v)) (vt, h)) in
+    if tail
+    then (
+      let r = ins b "musttail call %s" text in
+      emitf b "ret %s %s" vt r;
+      None)
+    else Some (ins b "call %s" text, current_label b)
+  in
+  let result =
+    if String.equal name "%perform"
+    then call 1
+    else
+      let n = ins b "load i64, ptr @camll_msg_n" in
+      let one = fresh_label b "M" and three = fresh_label b "M" in
+      emitf b "br i1 %s, label %%%s, label %%%s" (ins b "icmp eq i64 %s, 1" n) one three;
+      switch_to b one;
+      let r1 = call 1 in
+      switch_to b three;
+      let r3 = call 3 in
+      match r1, r3 with
+      | Some (r1, l1), Some (r3, l3) ->
+          let j = fresh_label b "J" in
+          switch_to b l1;
+          emitf b "br label %%%s" j;
+          switch_to b l3;
+          emitf b "br label %%%s" j;
+          switch_to b j;
+          Some (ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" vt r1 l1 r3 l3, j)
+      | _ -> None
+  in
+  match result with
+  | Some (r, _) ->
+      check_exn ctx traps r;
+      Some r
+  | None -> None
+
 (* Instructions *)
 
 let translate_instr ctx traps i =
@@ -180,6 +243,8 @@ let translate_instr ctx traps i =
           define ctx x r (Ll_data.constant_repr ctx.p.out c r)
       | Special (Alias_prim name) ->
           failwith (Printf.sprintf "llvm_of_ocaml: unsupported alias primitive %s" name)
+      | Prim (Extern (name, _), args) when is_effect_primitive name ->
+          define ctx x Val (Option.get (effect_call ctx traps name args ~tail:false))
       | Prim (Extern (name, _), args) ->
           let args = List.map args ~f:(fun a -> prim_arg ctx a) in
           let r, v = primitive ctx traps name args in
@@ -273,6 +338,18 @@ let translate_block ctx pc =
       | None, Some (Global _) -> define ctx x r (local_name x)
       | None, _ -> Var.Hashtbl.replace ctx.values x (local_name x));
   let traps = Addr.Hashtbl.find ctx.traps pc in
+  let rec strip_events l =
+    match l with
+    | Event _ :: r -> strip_events r
+    | _ -> l
+  in
+  match strip_events (List.rev block.body), block.branch with
+  | Let (x, Prim (Extern (name, _), args)) :: rem, Return y
+    when ctx.tailcc && List.is_empty traps && Var.equal x y && is_effect_primitive name
+         && repr_equal ctx.ret Val ->
+      List.iter (List.rev rem) ~f:(fun i -> translate_instr ctx traps i);
+      ignore (effect_call ctx traps name args ~tail:true)
+  | _ ->
   match tail_call ctx block traps with
   | Some (body, x, f, args, exact) -> (
       List.iter body ~f:(fun i -> translate_instr ctx traps i);

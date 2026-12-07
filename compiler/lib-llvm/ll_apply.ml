@@ -82,7 +82,7 @@ let apply buf n =
   List.iteri args ~f:(fun i x ->
       emitf b "store %s %s, ptr %s" vt x (ins b "getelementptr %s, ptr %s, i64 %d" vt a i));
   let sp = ins b "call ptr @llvm.stacksave.p0()" in
-  emitf b "store ptr %s, ptr @camll_last_sp" sp;
+  emitf b "store ptr %s, ptr %s" sp (ins b "load ptr, ptr @camll_running");
   let r = ins b "call %s @camll_apply_slow(%s %%f, i64 %d, ptr %s)" vt vt n a in
   emitf b "ret %s %s" vt r;
   Printf.bprintf buf "define internal tailcc %s @camll_apply%d(%s) %s {\n" vt n ptext gc;
@@ -147,7 +147,9 @@ declare i64 @llvm.bswap.i64(i64)
 
 @caml_state = external thread_local(initialexec) global ptr
 @camll_args = external thread_local(initialexec) global [256 x i64]
-@camll_last_sp = external thread_local(initialexec) global ptr
+@camll_running = external thread_local(initialexec) global ptr
+@camll_msg_n = external thread_local(initialexec) global i64
+@camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]
 @caml_global_data = external global ptr addrspace(1)
 @caml_int64_ops = external global i8
 @caml_int32_ops = external global i8
@@ -169,7 +171,9 @@ declare ptr addrspace(1) @camll_ccall5(ptr, ptr addrspace(1), ptr addrspace(1), 
 declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
 declare ptr addrspace(1) @camll_raise_zero_divide()
 declare ptr addrspace(1) @camll_raise_bound_error()
-declare ptr addrspace(1) @camll_raise_unhandled_effect()
+declare ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_perform(ptr addrspace(1))
+declare ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_apply_slow(ptr addrspace(1), i64, ptr)
 declare ptr addrspace(1) @camll_string_concat(ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_format_int(ptr addrspace(1), ptr addrspace(1))
@@ -204,7 +208,8 @@ entry:
   br i1 %c, label %gc, label %ok, !prof !0
 gc:
   %sp = call ptr @llvm.stacksave.p0()
-  store ptr %sp, ptr @camll_last_sp
+  %fiber = load ptr, ptr @camll_running
+  store ptr %sp, ptr %fiber
   call void @camll_alloc_gc(i64 %wosize)
   %yp2 = load ptr, ptr %ypp
   br label %ok
@@ -216,6 +221,16 @@ ok:
   %v = inttoptr i64 %vi to ptr addrspace(1)
   ret ptr addrspace(1) %v
 }
+
+; The closure raising its argument (for the runtime)
+define internal tailcc ptr addrspace(1) @camll_raise_arg(ptr addrspace(1) %exn, ptr addrspace(1) %env) #0 gc "statepoint-example" {
+entry:
+  %r = getelementptr i8, ptr addrspace(1) %exn, i64 2
+  ret ptr addrspace(1) %r
+}
+
+@camll_raise_closure_block = internal constant <{ i64, ptr, i64 }> <{ i64 3063, ptr @camll_raise_arg, i64 72057594037927941 }>, align 8
+@camll_raise_closure = constant ptr addrspace(1) addrspacecast (ptr getelementptr inbounds (i8, ptr @camll_raise_closure_block, i64 8) to ptr addrspace(1))
 
 define internal void @camll_modify_field(ptr addrspace(1) %fp, ptr addrspace(1) %v) #2 {
 entry:

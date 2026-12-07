@@ -536,10 +536,8 @@ let primitive ctx traps name (args : arg list) : repr * string =
           | "caml_oo_cache_id", 0 -> Val, c_call ctx ~gc:false "camll_oo_cache_id" []
           | "caml_get_cached_method", 3 ->
               Val, c_call ctx ~gc:false "camll_get_cached_method" (vals [ arg Val 0; arg Val 1; arg Val 2 ])
-          | ("%perform" | "%reperform" | "%resume" | "%with_stack" | "%with_stack_bind"), _ ->
-              raise_with ctx traps "camll_raise_unhandled_effect";
-              switch_to b (fresh_label b "D");
-              Val, val_unit
+          | ("%with_stack" | "%with_stack_bind"), _ ->
+              failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name)
           | "caml_alloc_dummy_function", 2 -> Val, ccall ctx traps "camll_alloc_dummy_function" [ arg Val 0; arg Val 1 ]
           | "caml_ml_gc_ramp_up", 1 -> Val, ccall ctx traps "camll_ml_gc_ramp_up" [ arg Val 0 ]
           | "caml_domain_spawn", 2 -> Val, ccall ctx traps "camll_domain_spawn" [ arg Val 0; arg Val 1 ]

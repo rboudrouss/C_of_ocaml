@@ -109,77 +109,60 @@ extern const intnat camll_max_arity;
 extern const uint8_t *const camll_stackmaps[];
 
 /****************************************************************/
-/* Threads */
+/* Fibers
 
-/* The stack pointer of the innermost frame of generated code when it
-   calls C code which may trigger a GC or call back OCaml code: the frame
-   of the C function called starts just below, with its return address.
-   Stored by the generated code before each such call. */
-_Thread_local char *camll_last_sp = NULL;
+   The code runs on fibers: the main fiber of each thread (its native
+   stack), and the fibers of the effect handlers, each with a native stack
+   of its own (see "Effect handlers" below). The frames of generated code of
+   a fiber form segments of its stack, between calls from C code: each call
+   from C into generated code saves the start of the segment below in a
+   link, on the C stack. A fiber is the [struct stack_info] of the OCaml
+   runtime, which scans it with [caml_scan_stack]. */
 
-/* The arguments of a call of an OCaml function after the fifth one (see
-   Ll_ir.pass_args): never on the stack */
-_Thread_local int64_t camll_args[256];
-
-/* The frames of generated code form segments of the native stack, between
-   calls from C code. Each call from C into generated code saves the
-   [camll_last_sp] of the segment below in a link, on the C stack. */
+/* A segment of frames of generated code: the stack pointer of its
+   innermost frame when it calls C code, if any */
 struct camll_link {
   char *sp;
   struct camll_link *prev;
   char *bottom; /* The frame of the C function calling generated code */
 };
 
-struct camll_thread {
-  char **last_sp;
-  struct camll_link **links;
-  value *async_exn;
-  int domain;
-  struct camll_thread *next, **prevp;
+struct camll_fiber {
+  /* The stack pointer of the innermost frame of generated code when it
+     calls C code which may trigger a GC, call back OCaml code or switch
+     fibers: the frame of the C function called starts just below, with its
+     return address. Stored by the generated code before each such call
+     (first field: the generated code knows its offset). */
+  char *last_sp;
+  struct camll_link *links; /* The segments below */
+  struct camll_fiber *parent;
+  value hval, hexn, heff;   /* Handlers */
+  char *saved_sp;           /* Native stack pointer while suspended */
+  struct caml__roots_block *local_roots;
+  struct caml_exception_context *external_raise;
+  char *stack;              /* Its native stack ([NULL]: the main one) */
+  size_t stack_size;
+  int64_t id;
+  struct camll_fiber *next_free;
 };
 
-static _Thread_local struct camll_link *camll_links = NULL;
+/* The fiber running on this thread */
+_Thread_local struct camll_fiber *camll_running = NULL;
+
+/* The arguments of a call of an OCaml function after the fifth one (see
+   Ll_ir.pass_args): never on the stack */
+_Thread_local int64_t camll_args[256];
+
 /* An exception raised by an asynchronous action which an allocation ran
    (see [camll_alloc_gc]), raised at the next call of a C function which may
    raise; [Val_unit] if none */
 static _Thread_local value camll_async_exn = Val_unit;
-static _Thread_local struct camll_thread camll_self;
 
-#define CAMLL_MAX_DOMAINS 128
-static struct camll_thread *camll_threads[CAMLL_MAX_DOMAINS];
-static pthread_mutex_t camll_threads_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_key_t camll_thread_key;
-
-static void camll_thread_end(void *arg)
-{
-  struct camll_thread *t = arg;
-  pthread_mutex_lock(&camll_threads_lock);
-  if (t->next != NULL) t->next->prevp = t->prevp;
-  *t->prevp = t->next;
-  pthread_mutex_unlock(&camll_threads_lock);
-  t->last_sp = NULL;
-}
-
-static void camll_thread_start(void)
-{
-  struct camll_thread *t = &camll_self;
-  t->last_sp = &camll_last_sp;
-  t->links = &camll_links;
-  t->async_exn = &camll_async_exn;
-  t->domain = Caml_state->id;
-  pthread_mutex_lock(&camll_threads_lock);
-  t->next = camll_threads[t->domain];
-  if (t->next != NULL) t->next->prevp = &t->next;
-  t->prevp = &camll_threads[t->domain];
-  camll_threads[t->domain] = t;
-  pthread_mutex_unlock(&camll_threads_lock);
-  pthread_setspecific(camll_thread_key, t);
-}
-
-/* The other threads start running OCaml code in a callback */
+/* The threads which run OCaml code start in a callback */
 static inline void camll_thread_check(void)
 {
-  if (CAMLL_UNLIKELY(camll_self.last_sp == NULL)) camll_thread_start();
+  if (CAMLL_UNLIKELY(camll_running == NULL))
+    camll_running = (struct camll_fiber *)Caml_state->current_stack;
 }
 
 /****************************************************************/
@@ -373,11 +356,11 @@ static inline void camll_scan_slot(scanning_action action, void *fdata,
   }
 }
 
-/* The frames of a thread, from the innermost one [sp] */
+/* The frames of a fiber, from the innermost one [sp] */
 static int camll_debug_stack = -1;
 
-static void camll_scan_stack(scanning_action action, void *fdata, char *sp,
-                             struct camll_link *links)
+static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
+                              struct camll_link *links)
 {
   if (CAMLL_UNLIKELY(camll_debug_stack < 0))
     camll_debug_stack = getenv("CAMLL_DEBUG_STACK") != NULL;
@@ -420,19 +403,29 @@ static void camll_scan_stack(scanning_action action, void *fdata, char *sp,
   }
 }
 
+/* The fibers [stack] and its parents (the current fibers of the threads,
+   and the fibers of the continuations) */
+void caml_scan_stack(scanning_action f, scanning_action_flags fflags,
+                     void *fdata, struct stack_info *stack, value *gc_regs)
+{
+  (void)fflags;
+  (void)gc_regs;
+  for (struct camll_fiber *fb = (struct camll_fiber *)stack; fb != NULL;
+       fb = fb->parent) {
+    camll_scan_frames(f, fdata, fb->last_sp, fb->links);
+    if (Is_block(fb->hval)) f(fdata, fb->hval, &fb->hval);
+    if (Is_block(fb->hexn)) f(fdata, fb->hexn, &fb->hexn);
+    if (Is_block(fb->heff)) f(fdata, fb->heff, &fb->heff);
+  }
+}
+
 static scan_roots_hook camll_prev_scan_roots_hook = NULL;
 
 static void camll_scan_roots(scanning_action action,
                              scanning_action_flags flags, void *fdata,
                              caml_domain_state *domain)
 {
-  pthread_mutex_lock(&camll_threads_lock);
-  for (struct camll_thread *t = camll_threads[domain->id]; t != NULL;
-       t = t->next) {
-    camll_scan_stack(action, fdata, *t->last_sp, *t->links);
-    if (Is_block(*t->async_exn)) action(fdata, *t->async_exn, t->async_exn);
-  }
-  pthread_mutex_unlock(&camll_threads_lock);
+  if (Is_block(camll_async_exn)) action(fdata, camll_async_exn, &camll_async_exn);
   /* The globals, scanned once: by the main domain, which takes part in
      all the collections */
   if (domain->id == 0)
@@ -446,10 +439,8 @@ static void camll_scan_roots(scanning_action action,
 
 static void camll_init_roots(void)
 {
-  if (pthread_key_create(&camll_thread_key, camll_thread_end) != 0)
-    caml_fatal_error("llvm_of_ocaml: cannot initialize the threads");
   camll_init_frames();
-  camll_thread_start();
+  camll_thread_check();
   camll_prev_scan_roots_hook = atomic_load(&caml_scan_roots_hook);
   atomic_store(&caml_scan_roots_hook, camll_scan_roots);
 }
@@ -457,14 +448,15 @@ static void camll_init_roots(void)
 /* A call from C into generated code: the frames of the generated code
    below are a segment of their own */
 #define CAMLL_ENTER(link)                                               \
-  (link).sp = camll_last_sp;                                            \
+  struct camll_fiber *link##_fiber = camll_running;                     \
+  (link).sp = link##_fiber->last_sp;                                    \
   (link).bottom = __builtin_frame_address(0);                           \
-  (link).prev = camll_links;                                            \
-  camll_links = &(link);                                                \
-  camll_last_sp = NULL
+  (link).prev = link##_fiber->links;                                    \
+  link##_fiber->links = &(link);                                        \
+  link##_fiber->last_sp = NULL
 #define CAMLL_LEAVE(link)                                               \
-  camll_links = (link).prev;                                            \
-  camll_last_sp = (link).sp
+  link##_fiber->links = (link).prev;                                    \
+  link##_fiber->last_sp = (link).sp
 
 /****************************************************************/
 /* Asynchronous actions and allocation */
@@ -570,16 +562,17 @@ struct camll_location {
   volatile value exn = Val_unit;                                        \
   struct caml_exception_context ctx;                                    \
   struct caml_exception_context *saved = Caml_state->external_raise;    \
-  struct camll_link *volatile links = camll_links;                      \
-  char *volatile last_sp = camll_last_sp;                               \
+  struct camll_fiber *fiber = camll_running;                            \
+  struct camll_link *volatile links = fiber->links;                     \
+  char *volatile last_sp = fiber->last_sp;                              \
   value res;                                                            \
   ctx.jmp = &buf;                                                       \
   ctx.local_roots = Caml_state->local_roots;                            \
   ctx.exn_bucket = &exn;                                                \
   if (sigsetjmp(buf.buf, 0)) {                                          \
     Caml_state->external_raise = saved;                                 \
-    camll_links = links;                                                \
-    camll_last_sp = last_sp;                                            \
+    fiber->links = links;                                               \
+    fiber->last_sp = last_sp;                                           \
     return Make_exception_result(exn);                                  \
   }                                                                     \
   Caml_state->external_raise = &ctx;                                    \
@@ -656,15 +649,6 @@ value camll_raise_stack_overflow(void)
   return Make_exception_result(Field(caml_global_data, STACK_OVERFLOW_EXN));
 }
 
-static value camll_unhandled_effect(void)
-{
-  caml_fatal_error("llvm_of_ocaml: effects are not supported yet");
-}
-
-value camll_raise_unhandled_effect(void)
-{
-  return camll_ccall0(camll_unhandled_effect);
-}
 
 /* The exception [exn] of the global data with a string argument, as
    raised by [caml_raise_with_string] */
@@ -1029,6 +1013,428 @@ value camll_alloc_dummy_function(value size, value arity)
 {
   (void)arity;
   return caml_alloc_dummy(Val_long(2 * Long_val(size) + 1));
+}
+
+/****************************************************************/
+/* Effect handlers (replaces the bytecode runtime's fiber.c)
+
+   Each fiber of an effect handler runs on a native stack of its own. A
+   switch between fibers ([camll_swap]) saves the callee-saved registers on
+   the stack left and its stack pointer, and restores those of the fiber
+   resumed. The fiber left waits in a C function called by the generated
+   code ([camll_resume], [camll_perform], [camll_reperform]); when it is
+   resumed, it is given a message: a closure, and the arguments to apply it
+   to ([camll_msg_n] arguments in [camll_msg]), which the C function
+   returns to the generated code, which makes the call (as a tail call for
+   the handlers). A fiber which ends gives its parent its handler of
+   values or of exceptions to call. */
+
+#include <caml/fiber.h>
+
+/* (defined by fiber.c in the bytecode runtime) */
+value caml_global_data = Val_unit;
+
+_Thread_local int64_t camll_msg_n;
+_Thread_local value camll_msg[3];
+
+/* A fiber which ended, freed once left */
+static _Thread_local struct camll_fiber *camll_ended = NULL;
+
+void camll_swap(char **save_sp, char *new_sp);
+
+#if defined(__x86_64__)
+__asm__(".text\n"
+        ".globl camll_swap\n"
+        ".type camll_swap, @function\n"
+        "camll_swap:\n"
+        "  pushq %rbp\n"
+        "  pushq %rbx\n"
+        "  pushq %r12\n"
+        "  pushq %r13\n"
+        "  pushq %r14\n"
+        "  pushq %r15\n"
+        "  movq %rsp, (%rdi)\n"
+        "  movq %rsi, %rsp\n"
+        "  popq %r15\n"
+        "  popq %r14\n"
+        "  popq %r13\n"
+        "  popq %r12\n"
+        "  popq %rbx\n"
+        "  popq %rbp\n"
+        "  retq\n"
+        ".size camll_swap, .-camll_swap\n");
+#define CAMLL_SWAP_WORDS 6
+#elif defined(__aarch64__)
+__asm__(".text\n"
+        ".globl camll_swap\n"
+        ".type camll_swap, %function\n"
+        "camll_swap:\n"
+        "  sub sp, sp, #176\n"
+        "  stp x19, x20, [sp, #0]\n"
+        "  stp x21, x22, [sp, #16]\n"
+        "  stp x23, x24, [sp, #32]\n"
+        "  stp x25, x26, [sp, #48]\n"
+        "  stp x27, x28, [sp, #64]\n"
+        "  stp x29, x30, [sp, #80]\n"
+        "  stp d8, d9, [sp, #96]\n"
+        "  stp d10, d11, [sp, #112]\n"
+        "  stp d12, d13, [sp, #128]\n"
+        "  stp d14, d15, [sp, #144]\n"
+        "  mov x9, sp\n"
+        "  str x9, [x0]\n"
+        "  mov sp, x1\n"
+        "  ldp x19, x20, [sp, #0]\n"
+        "  ldp x21, x22, [sp, #16]\n"
+        "  ldp x23, x24, [sp, #32]\n"
+        "  ldp x25, x26, [sp, #48]\n"
+        "  ldp x27, x28, [sp, #64]\n"
+        "  ldp x29, x30, [sp, #80]\n"
+        "  ldp d8, d9, [sp, #96]\n"
+        "  ldp d10, d11, [sp, #112]\n"
+        "  ldp d12, d13, [sp, #128]\n"
+        "  ldp d14, d15, [sp, #144]\n"
+        "  add sp, sp, #176\n"
+        "  ret\n"
+        ".size camll_swap, .-camll_swap\n");
+#endif
+
+/* The message of a switch: the closure to call, and its arguments */
+_Thread_local value camll_msg_fn;
+
+/* Switch from the running fiber to [to], with a message */
+static void camll_switch_to(struct camll_fiber *to)
+{
+  struct camll_fiber *from = camll_running;
+  from->local_roots = Caml_state->local_roots;
+  from->external_raise = Caml_state->external_raise;
+  camll_running = to;
+  Caml_state->current_stack = (struct stack_info *)to;
+  Caml_state->local_roots = to->local_roots;
+  Caml_state->external_raise = to->external_raise;
+  camll_swap(&from->saved_sp, to->saved_sp);
+}
+
+/* Back on a fiber: the closure of the message */
+static value camll_take_message(void)
+{
+  if (camll_ended != NULL) {
+    struct camll_fiber *f = camll_ended;
+    camll_ended = NULL;
+    caml_free_stack((struct stack_info *)f);
+  }
+  return camll_msg_fn;
+}
+
+/* The native stacks of the fibers: reserved, committed when used, with a
+   guard page; those of the fibers which ended are kept for the next ones
+   (with their frame of [camll_fiber_main], ready to start again) */
+#ifndef CAMLL_FIBER_STACK_SIZE
+#define CAMLL_FIBER_STACK_SIZE ((size_t)8 << 20)
+#endif
+#define CAMLL_FIBER_CACHE 64
+
+static _Thread_local struct camll_fiber *camll_free_fibers = NULL;
+static _Thread_local int camll_free_count = 0;
+static atomic_int_fast64_t camll_fiber_id = 1;
+
+static void camll_fiber_main(void);
+
+static struct camll_fiber *camll_new_fiber(void)
+{
+  struct camll_fiber *f;
+  if (camll_free_fibers != NULL) {
+    f = camll_free_fibers;
+    camll_free_fibers = f->next_free;
+    camll_free_count--;
+  } else {
+    char *stack, *top;
+    f = malloc(sizeof(struct camll_fiber));
+    if (f == NULL) return NULL;
+    stack = mmap(NULL, CAMLL_FIBER_STACK_SIZE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1,
+                 0);
+    if (stack == MAP_FAILED) {
+      free(f);
+      return NULL;
+    }
+    mprotect(stack, 4096, PROT_NONE);
+    f->stack = stack;
+    f->stack_size = CAMLL_FIBER_STACK_SIZE;
+    /* The first switch to the fiber returns to [camll_fiber_main] */
+    top = stack + CAMLL_FIBER_STACK_SIZE;
+    top -= 2 * sizeof(void *);
+    ((void **)top)[1] = NULL;
+    ((void **)top)[0] = (void *)camll_fiber_main;
+    top -= CAMLL_SWAP_WORDS * sizeof(void *);
+    memset(top, 0, CAMLL_SWAP_WORDS * sizeof(void *));
+    f->saved_sp = top;
+  }
+  f->last_sp = NULL;
+  f->links = NULL;
+  f->parent = NULL;
+  f->local_roots = NULL;
+  f->external_raise = NULL;
+  f->next_free = NULL;
+  f->id = atomic_fetch_add(&camll_fiber_id, 1);
+  return f;
+}
+
+/* The bottom of the native stack of a fiber: runs the closure of the first
+   message, then gives the parent the handler of its result. The fiber is
+   then freed by the parent, its stack kept for another fiber, which starts
+   again here. */
+static void camll_fiber_main(void)
+{
+  while (1) {
+    struct camll_fiber *self = camll_running;
+    value r, fn = camll_msg_fn, arg = camll_msg[0];
+    {
+      CAMLparam0();
+      CAMLlocal1(a);
+      a = arg;
+      r = camll_applyv(fn, 1, &a);
+      CAMLdrop;
+    }
+    if (Is_exception_result(r)) {
+      camll_msg_fn = self->hexn;
+      camll_msg[0] = Extract_exception(r);
+    } else {
+      camll_msg_fn = self->hval;
+      camll_msg[0] = r;
+    }
+    camll_msg_n = 1;
+    camll_ended = self;
+    camll_switch_to(self->parent);
+  }
+}
+
+CAMLprim value caml_alloc_stack(value hval, value hexn, value heff)
+{
+  struct camll_fiber *f = camll_new_fiber();
+  if (f == NULL) caml_raise_out_of_memory();
+  f->hval = hval;
+  f->hexn = hexn;
+  f->heff = heff;
+  return Val_ptr(f);
+}
+
+struct stack_info *caml_alloc_main_stack(uintnat init_wsize)
+{
+  struct camll_fiber *f = calloc(1, sizeof(struct camll_fiber));
+  (void)init_wsize;
+  if (f == NULL) return NULL;
+  f->hval = f->hexn = f->heff = Val_unit;
+  return (struct stack_info *)f;
+}
+
+void caml_free_stack(struct stack_info *stack)
+{
+  struct camll_fiber *f = (struct camll_fiber *)stack;
+  if (f->stack == NULL) {
+    free(f);
+    return;
+  }
+  f->hval = f->hexn = f->heff = Val_unit;
+  if (camll_free_count < CAMLL_FIBER_CACHE) {
+    f->next_free = camll_free_fibers;
+    camll_free_fibers = f;
+    camll_free_count++;
+  } else {
+    munmap(f->stack, f->stack_size);
+    free(f);
+  }
+}
+
+/* The closure raising its argument, defined by the generated code */
+extern value camll_raise_closure;
+
+static const value *camll_named_exn(const char *name)
+{
+  const value *exn = caml_named_value(name);
+  if (exn == NULL) {
+    fprintf(stderr, "Fatal error: exception %s\n", name);
+    exit(2);
+  }
+  return exn;
+}
+
+value caml_make_unhandled_effect_exn(value effect)
+{
+  CAMLparam1(effect);
+  value res;
+  const value *exn = camll_named_exn("Effect.Unhandled");
+  res = caml_alloc_small(2, 0);
+  Field(res, 0) = *exn;
+  Field(res, 1) = effect;
+  CAMLreturn(res);
+}
+
+CAMLexport void caml_raise_unhandled_effect(value effect)
+{
+  caml_raise(caml_make_unhandled_effect_exn(effect));
+}
+
+CAMLexport void caml_raise_continuation_already_resumed(void)
+{
+  caml_raise(*camll_named_exn("Effect.Continuation_already_resumed"));
+}
+
+CAMLprim value caml_continuation_use_noexc(value cont)
+{
+  value v = Field(cont, 0);
+  Field(cont, 0) = Val_ptr(NULL);
+  return v;
+}
+
+CAMLprim value caml_continuation_use(value cont)
+{
+  value v = caml_continuation_use_noexc(cont);
+  if (v == Val_ptr(NULL)) caml_raise_continuation_already_resumed();
+  return v;
+}
+
+CAMLprim value caml_continuation_use_and_update_handler_noexc(
+    value cont, value hval, value hexn, value heff)
+{
+  value stack = caml_continuation_use_noexc(cont);
+  struct camll_fiber *f;
+  if (Ptr_val(stack) == NULL) return stack;
+  f = Ptr_val(Field(cont, 1));
+  f->hval = hval;
+  f->hexn = hexn;
+  f->heff = heff;
+  return stack;
+}
+
+void caml_continuation_replace(value cont, struct stack_info *stk)
+{
+  Field(cont, 0) = Val_ptr(stk);
+}
+
+/* [%resume]: run the fibers [stack] to [tail] (or [stack] alone), whose
+   last one gets the running fiber as parent, from the call of [f] to
+   [arg]. Returns the handler to call, once they end or perform an
+   effect. */
+value camll_resume(value stack, value f, value arg, value tail)
+{
+  struct camll_fiber *fb = Ptr_val(stack), *last = Ptr_val(tail);
+  if (fb == NULL)
+    return camll_ccall0((camll_prim0)caml_raise_continuation_already_resumed);
+  if (last == NULL) last = fb;
+  last->parent = camll_running;
+  camll_msg_fn = f;
+  camll_msg[0] = arg;
+  camll_msg_n = 1;
+  camll_switch_to(fb);
+  return camll_take_message();
+}
+
+/* [%perform]: give the parent its effect handler to call with the
+   effect, the continuation and the running fiber. Returns the closure to
+   call once resumed. */
+value camll_perform(value eff)
+{
+  CAMLparam1(eff);
+  CAMLlocal1(cont);
+  struct camll_fiber *self = camll_running;
+  if (self->parent == NULL) {
+    value exn = caml_make_unhandled_effect_exn(eff);
+    CAMLreturn(Make_exception_result(exn));
+  }
+  cont = caml_alloc_small(2, Cont_tag);
+  Field(cont, 0) = Val_ptr(self);
+  Field(cont, 1) = Val_ptr(self);
+  {
+    struct camll_fiber *parent = self->parent;
+    self->parent = NULL;
+    camll_msg_fn = self->heff;
+    camll_msg[0] = eff;
+    camll_msg[1] = cont;
+    camll_msg[2] = Val_ptr(self);
+    camll_msg_n = 3;
+    CAMLdrop;
+    camll_switch_to(parent);
+  }
+  return camll_take_message();
+}
+
+/* [%reperform]: an effect not handled by the handler of the running fiber
+   goes to the handler of its parent, the fiber added to the
+   continuation */
+value camll_reperform(value eff, value cont, value tail)
+{
+  struct camll_fiber *self = camll_running, *parent = self->parent;
+  struct camll_fiber *cont_tail = Ptr_val(tail);
+  if (parent == NULL) {
+    CAMLparam2(eff, cont);
+    CAMLlocal2(exn, stack);
+    exn = caml_make_unhandled_effect_exn(eff);
+    stack = caml_continuation_use_noexc(cont);
+    CAMLdrop;
+    if (Ptr_val(stack) == NULL)
+      return camll_ccall0((camll_prim0)caml_raise_continuation_already_resumed);
+    return camll_resume(stack, camll_raise_closure, exn, tail);
+  }
+  self->parent = NULL;
+  cont_tail->parent = self;
+  Field(cont, 1) = Val_ptr(self);
+  camll_msg_fn = self->heff;
+  camll_msg[0] = eff;
+  camll_msg[1] = cont;
+  camll_msg[2] = Val_ptr(self);
+  camll_msg_n = 3;
+  camll_switch_to(parent);
+  return camll_take_message();
+}
+
+/* The rest of fiber.c */
+int caml_try_realloc_stack(asize_t required_space)
+{
+  (void)required_space;
+  return 1;
+}
+
+void caml_change_max_stack_size(uintnat new_max_wsize)
+{
+  (void)new_max_wsize;
+}
+
+uintnat caml_get_init_stack_wsize(void) { return 4096; }
+
+uintnat caml_current_stack_size(void) { return 0; }
+
+uintnat caml_live_stacks_memory(void) { return 0; }
+
+void caml_free_stack_memory(struct stack_info *stack) { (void)stack; }
+
+struct stack_info **caml_alloc_stack_cache(void)
+{
+  return calloc(16, sizeof(struct stack_info *));
+}
+
+void caml_free_stack_cache(struct stack_info **cache) { free(cache); }
+
+atomic_uintnat caml_cache_stacks_per_class = 0;
+
+CAMLprim value caml_ensure_stack_capacity(value required_space)
+{
+  (void)required_space;
+  return Val_unit;
+}
+
+void caml_free_gc_regs_buckets(value *gc_regs_buckets) { (void)gc_regs_buckets; }
+
+struct stack_info *caml_alloc_stack_noexc(mlsize_t wosize, value hval,
+                                          value hexn, value heff, int64_t id)
+{
+  struct camll_fiber *f = camll_new_fiber();
+  (void)wosize;
+  (void)id;
+  if (f == NULL) return NULL;
+  f->hval = hval;
+  f->hexn = hexn;
+  f->heff = heff;
+  return (struct stack_info *)f;
 }
 
 /****************************************************************/
