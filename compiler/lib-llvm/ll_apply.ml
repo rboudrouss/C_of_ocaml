@@ -264,7 +264,7 @@ slow:
 
 let epilogue =
   {|
-attributes #0 = { nounwind "frame-pointer"="none" }
+attributes #0 = { nounwind "frame-pointer"="none" "no-realign-stack" }
 attributes #1 = { "gc-leaf-function" }
 attributes #2 = { alwaysinline nounwind }
 attributes #3 = { nounwind willreturn memory(none) "gc-leaf-function" }

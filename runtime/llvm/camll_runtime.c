@@ -220,16 +220,20 @@ struct camll_stackmap_location {
 enum { CAMLL_LOC_REGISTER = 1, CAMLL_LOC_DIRECT = 2, CAMLL_LOC_INDIRECT = 3,
        CAMLL_LOC_CONSTANT = 4, CAMLL_LOC_CONSTANT_INDEX = 5 };
 
-/* The offset from the stack pointer of a location holding a value, or 1
-   for a constant */
-static int32_t camll_location_offset(const struct camll_stackmap_location *l)
+/* The offset from the stack pointer of a location holding values (a
+   vector of [*n] values), or 1 for a constant */
+static int32_t camll_location_offset(const struct camll_stackmap_location *l,
+                                     int *n)
 {
+  *n = 1;
   if (l->kind == CAMLL_LOC_CONSTANT || l->kind == CAMLL_LOC_CONSTANT_INDEX)
     return 1;
   if (l->kind != CAMLL_LOC_INDIRECT || l->reg != CAMLL_SP_DWARF
-      || l->size != sizeof(value))
+      || l->size % sizeof(value) != 0)
     caml_fatal_error("llvm_of_ocaml: unsupported stack map location "
-                     "(kind %d, register %d)", l->kind, l->reg);
+                     "(kind %d, register %d, size %d)", l->kind, l->reg,
+                     l->size);
+  *n = l->size / sizeof(value);
   return l->offset;
 }
 
@@ -238,9 +242,9 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
 {
   /* Locations: the calling convention, the flags, the number of
      deoptimization arguments, these arguments, then pairs (base, derived
-     pointer) */
+     pointer), possibly vectors */
   int32_t *ofs;
-  int nslots = 0, nderived = 0, ndeopt, first;
+  int nslots = 0, nderived = 0, ndeopt, first, words = 0;
   uintptr_t i;
   if (n < 3 || locs[2].kind != CAMLL_LOC_CONSTANT)
     caml_fatal_error("llvm_of_ocaml: unexpected stack map record");
@@ -248,25 +252,34 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
   first = 3 + ndeopt;
   if ((n - first) % 2 != 0)
     caml_fatal_error("llvm_of_ocaml: unexpected stack map record");
-  ofs = malloc(sizeof(int32_t) * (n - first) * 2 + 1);
+  for (int j = first; j < n; j++) words += locs[j].size / sizeof(value) + 1;
+  ofs = malloc(sizeof(int32_t) * (2 * words + 1));
   if (ofs == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
   /* The slots of the base pointers, each once */
   for (int j = first; j < n; j += 2) {
-    int32_t b = camll_location_offset(&locs[j]);
-    int dup = 0;
+    int k;
+    int32_t b = camll_location_offset(&locs[j], &k);
     if (b == 1) continue;
-    for (int k = 0; k < nslots; k++)
-      if (ofs[k] == b) dup = 1;
-    if (!dup) ofs[nslots++] = b;
+    for (int e = 0; e < k; e++) {
+      int dup = 0;
+      int32_t o = b + e * sizeof(value);
+      for (int m = 0; m < nslots; m++)
+        if (ofs[m] == o) dup = 1;
+      if (!dup) ofs[nslots++] = o;
+    }
   }
   for (int j = first; j < n; j += 2) {
-    int32_t b = camll_location_offset(&locs[j]);
-    int32_t d = camll_location_offset(&locs[j + 1]);
+    int k, k2;
+    int32_t b = camll_location_offset(&locs[j], &k);
+    int32_t d = camll_location_offset(&locs[j + 1], &k2);
     /* (a pointer derived from static data does not move) */
     if (b == d || d == 1 || b == 1) continue;
-    ofs[nslots + 2 * nderived] = b;
-    ofs[nslots + 2 * nderived + 1] = d;
-    nderived++;
+    if (k != k2) caml_fatal_error("llvm_of_ocaml: unexpected derived vector");
+    for (int e = 0; e < k; e++) {
+      ofs[nslots + 2 * nderived] = b + e * sizeof(value);
+      ofs[nslots + 2 * nderived + 1] = d + e * sizeof(value);
+      nderived++;
+    }
   }
   i = camll_hash_ra(ra) & camll_frames_mask;
   while (camll_frames[i].ra != 0) {
