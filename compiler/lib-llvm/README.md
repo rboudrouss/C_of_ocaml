@@ -12,6 +12,20 @@ parts of the runtime tied to the interpreter (`interp.c`, `callback.c`,
 The C stubs of the libraries are the static libraries of their bytecode
 stubs (`dllNAME.so` in the executable: `libNAME.a`).
 
+## Usage
+
+```sh
+ocamlfind ocamlc -package unix -linkpkg prog.ml -o prog.bc   # or dune, (modes byte)
+llvm_of_ocaml prog.bc -o prog
+```
+
+`opt`, `llc`, `llvm-split`, `objcopy`, `clang` and the `ocamlc` of the switch
+which compiled the bytecode must be in `PATH` (LLVM 19 or later). The stubs
+of the libraries are found from the bytecode; their system libraries are
+given with `-cclib` (`-cclib -lgmp` for zarith). `--opt 3` optimizes the
+intermediate code more, `-O N` sets the level of LLVM, `-j N` the parallel
+jobs of the code generation. Tests: `tools/llvm_of_ocaml_tests.sh`.
+
 ## Modules
 
 - `ll_ir.ml`: the text of LLVM IR, the representations of the values, a
