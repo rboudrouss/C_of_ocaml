@@ -220,7 +220,7 @@ gc:
   br label %ok
 ok:
   %p = phi ptr [ %np, %entry ], [ %yp2, %gc ]
-  store i64 %hd, ptr %p
+  store i64 %hd, ptr %p, !tbaa !4
   %pi = ptrtoint ptr %p to i64
   %vi = add i64 %pi, 8
   %v = inttoptr i64 %vi to ptr addrspace(1)
@@ -277,4 +277,9 @@ attributes #4 = { nounwind willreturn allockind("alloc") "alloc-family"="camll" 
 
 !0 = !{!"branch_weights", i32 1, i32 2000}
 !1 = !{!"branch_weights", i32 2000, i32 1}
+!2 = !{!"camll"}
+!3 = !{!"header", !2, i64 0}
+!4 = !{!3, !3, i64 0}
+!5 = !{!"bigarray", !2, i64 0}
+!6 = !{!5, !5, i64 0}
 |}

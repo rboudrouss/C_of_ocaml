@@ -161,10 +161,17 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
   in
   (* struct caml_ba_array: data, num_dims, flags, proxy, dim[] *)
   let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, i64 %d" v (8 + (8 * i)) in
-  let data = ins b "load ptr, ptr addrspace(1) %s" (field 0) in
-  let ok = ref (ins b "icmp eq i64 %s, %d" (ins b "load i64, ptr addrspace(1) %s" (field 1)) dims) in
+  let data = ins b "load ptr, ptr addrspace(1) %s, %s" (field 0) tbaa_bigarray in
+  let ok =
+    ref
+      (ins
+         b
+         "icmp eq i64 %s, %d"
+         (ins b "load i64, ptr addrspace(1) %s, %s" (field 1) tbaa_bigarray)
+         dims)
+  in
   let idx = List.init ~len:dims ~f:(fun d -> untag b ((List.nth args (d + 1)).get Tag)) in
-  let dim d = ins b "load i64, ptr addrspace(1) %s" (field (4 + d)) in
+  let dim d = ins b "load i64, ptr addrspace(1) %s, %s" (field (4 + d)) tbaa_bigarray in
   let ofs =
     let order = List.init ~len:dims ~f:(fun d -> d) in
     let order = if Poly.equal ba.layout Optimization_hint.Bigarray.C then order else List.rev order in
@@ -527,11 +534,13 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let d = Char.code name.[String.length name - 1] - Char.code '1' in
               let v = arg Val 0 in
               let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, i64 %d" v (8 + (8 * i)) in
-              let nd = ins b "load i64, ptr addrspace(1) %s" (field 1) in
+              let nd = ins b "load i64, ptr addrspace(1) %s, %s" (field 1) tbaa_bigarray in
               let fast = fresh_label b "B" and slow = fresh_label b "B" and join = fresh_label b "B" in
               emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp sgt i64 %s, %d" nd d) fast slow likely;
               switch_to b fast;
-              let x = tag_int b (ins b "load i64, ptr addrspace(1) %s" (field (4 + d))) in
+              let x =
+                tag_int b (ins b "load i64, ptr addrspace(1) %s, %s" (field (4 + d)) tbaa_bigarray)
+              in
               let fl = current_label b in
               emitf b "br label %%%s" join;
               switch_to b slow;

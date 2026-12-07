@@ -174,8 +174,19 @@ let store_field b v i x =
   emitf b "store ptr addrspace(1) %s, ptr addrspace(1) %s" x (field_addr b v i)
 
 (* The header of a block *)
+(* Type-based alias analysis: the headers of the blocks (written by the
+   allocations only) and the structures of the bigarrays (written by the
+   runtime only) are never written by the stores of the code *)
+let tbaa_header = "!tbaa !4"
+
+let tbaa_bigarray = "!tbaa !6"
+
 let header b v =
-  ins b "load i64, ptr addrspace(1) %s" (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
+  ins
+    b
+    "load i64, ptr addrspace(1) %s, %s"
+    (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
+    tbaa_header
 
 let wosize b v = ins b "lshr i64 %s, 10" (header b v)
 
