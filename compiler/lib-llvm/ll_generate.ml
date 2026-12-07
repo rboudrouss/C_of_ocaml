@@ -134,6 +134,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
     ; apply_arities = IntSet.empty
     ; max_arity = 1
     ; primitives = String.Hashtbl.create 128
+    ; polling = C_frame.uses_threads p || C_frame.uses_memprof p
     }
   in
   let set_signatures prog =

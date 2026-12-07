@@ -217,6 +217,22 @@ let effect_call ctx traps name args ~tail =
       Some r
   | None -> None
 
+(* A poll: the asynchronous actions (switches to other threads, signals,
+   stop-the-world requests of the other domains...) when requested *)
+let poll ctx traps =
+  let b = ctx.b in
+  let ds = ins b "load ptr, ptr @caml_state" in
+  let lim = ins b "load atomic i64, ptr %s monotonic, align 8" ds in
+  let yp = ins b "load i64, ptr %s" (ins b "getelementptr inbounds i8, ptr %s, i64 8" ds) in
+  let p = fresh_label b "P" and n = fresh_label b "N" in
+  emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp ult i64 %s, %s" yp lim) p n unlikely;
+  switch_to b p;
+  record_sp ctx;
+  let r = ins b "call ptr addrspace(1) @camll_poll()" in
+  check_exn ctx traps r;
+  emitf b "br label %%%s" n;
+  switch_to b n
+
 (* Instructions *)
 
 let translate_instr ctx traps i =
@@ -353,6 +369,7 @@ let translate_block ctx pc =
       | None, Some (Global _) -> define ctx x r (local_name x)
       | None, _ -> Var.Hashtbl.replace ctx.values x (local_name x));
   let traps = Addr.Hashtbl.find ctx.traps pc in
+  if ctx.p.polling && Addr.Hashtbl.mem ctx.loop_headers pc then poll ctx traps;
   let rec strip_events l =
     match l with
     | Event _ :: r -> strip_events r
@@ -388,16 +405,19 @@ let translate_block ctx pc =
    dominators, and the handlers in scope in each of them *)
 let function_blocks ctx pc =
   let order = ref [] in
+  let active = Addr.Hashtbl.create 16 in
   let rec visit pc t =
     match Addr.Hashtbl.find_opt ctx.traps pc with
     | Some t' ->
+        if Addr.Hashtbl.mem active pc then Addr.Hashtbl.replace ctx.loop_headers pc ();
         if List.length t <> List.length t'
         then failwith "llvm_of_ocaml: inconsistent exception handlers"
     | None -> (
         Addr.Hashtbl.add ctx.traps pc t;
+        Addr.Hashtbl.add active pc ();
         order := pc :: !order;
         let block = Addr.Map.find pc ctx.p.blocks in
-        match block.branch with
+        (match block.branch with
         | Return _ | Raise _ | Stop -> ()
         | Branch (pc', _) -> visit pc' t
         | Poptrap (pc', _) -> (
@@ -412,10 +432,13 @@ let function_blocks ctx pc =
             let h = Printf.sprintf "H%d" pc in
             Addr.Hashtbl.replace ctx.handlers pc h;
             visit pc1 ({ exn_var = x; handler = h } :: t);
-            visit pc2 t)
+            visit pc2 t);
+        Addr.Hashtbl.remove active pc)
   in
   visit pc [];
   List.rev !order
+
+
 
 (* The definition of a function: [params] with their representations,
    then the environment *)
@@ -432,6 +455,7 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
     ; ret
     ; traps = Addr.Hashtbl.create 16
     ; handlers = Addr.Hashtbl.create 4
+    ; loop_headers = Addr.Hashtbl.create 4
     ; phis = String.Hashtbl.create 16
     ; position = None
     ; raises_self = false
@@ -485,6 +509,11 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
         | None, Some (Global _) -> define ctx x r (local_name x)
         | None, _ -> Var.Hashtbl.replace ctx.values x (local_name x)
       else define ctx x r (Printf.sprintf "%%p%d" (Var.idx x)));
+  if p.polling
+     && tailcc
+     && List.exists pcs ~f:(fun pc ->
+            Option.is_some (tail_call ctx (Addr.Map.find pc p.blocks) (Addr.Hashtbl.find ctx.traps pc)))
+  then poll ctx [];
   branch ctx (pc, args);
   List.iter pcs ~f:(fun pc -> translate_block ctx pc);
   (* The phi nodes *)

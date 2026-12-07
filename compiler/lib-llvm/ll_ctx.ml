@@ -45,6 +45,9 @@ type prog =
   ; mutable apply_arities : IntSet.t  (** The [camll_applyN] used *)
   ; mutable max_arity : int
   ; primitives : int String.Hashtbl.t  (** The C primitives called, and their arity *)
+  ; polling : bool
+        (** The program uses threads, domains or Gc.Memprof: the loops and the
+            functions making tail calls poll *)
   }
 
 type location =
@@ -78,6 +81,7 @@ type fctx =
   ; ret : repr
   ; traps : trap list Addr.Hashtbl.t  (** The handlers in scope in each block *)
   ; handlers : string Addr.Hashtbl.t  (** Of the blocks ending with a Pushtrap *)
+  ; loop_headers : unit Addr.Hashtbl.t
   ; phis : phi list String.Hashtbl.t  (** By LLVM block *)
   ; mutable position : Parse_info.t option
   ; mutable raises_self : bool

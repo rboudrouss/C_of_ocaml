@@ -54,7 +54,7 @@ run_test() {
     fi
   done
   files=$(ocamlfind ocamldep -sort $deps "$name.ml")
-  ocamlfind ocamlc -package unix -linkpkg -w -a $OCAMLC_FLAGS $(ls ./*.mli 2>/dev/null) $files \
+  ocamlfind ocamlc -package unix${EXTRA_PACKAGES:+,$EXTRA_PACKAGES} -linkpkg -w -a $OCAMLC_FLAGS $(ls ./*.mli 2>/dev/null) $files \
     -o "$name.bc" > build.log 2>&1 || { res SKIP ocamlc; return; }
   if [ "${REF:-}" = bytecode ]; then
     exp=$w/ocamlrun.txt
