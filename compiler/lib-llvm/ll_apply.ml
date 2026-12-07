@@ -94,7 +94,9 @@ let pap buf ~max_arity m =
   let b = create () in
   let args = args_list m "%a" in
   let ptext = params b m (vt, "%self") in
-  let start = 2 in
+  (* The code pointer and the closure info, the code pointer again for an
+     arity of 2 or more, the function, its arguments *)
+  let start = if m >= 2 then 3 else 2 in
   let f = load_field b "%self" start in
   let n = ins b "sub i64 %s, %d" (wosize b "%self") (start + 1) in
   let cases = List.init ~len:(max_arity - m) ~f:(fun k -> k + 1) in

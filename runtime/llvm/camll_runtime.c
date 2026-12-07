@@ -980,7 +980,7 @@ value camll_make_pap(value f, intnat n, value *args)
   CAMLlocal1(r);
   int arity = Arity_closinfo(Closinfo_val(f));
   int left = arity - n;
-  int start = 2;
+  int start = left >= 2 ? 3 : 2;
   mlsize_t wosize = start + 1 + n;
   value code;
   if (left > camll_max_arity)
@@ -2125,6 +2125,12 @@ void camll_main(char **argv)
   if (exe_name == NULL) exe_name = caml_search_exe_in_path(argv[0]);
   Caml_state->external_raise = NULL;
   caml_init_signals();
+  /* The code, for the code pointers of the closures marshaled with
+     [Marshal.Closures] */
+  {
+    extern char __executable_start[], etext[];
+    caml_register_code_fragment(__executable_start, etext, DIGEST_LATER, NULL);
+  }
   camll_init_roots();
   caml_register_generational_global_root(&caml_global_data);
   caml_modify_generational_global_root(

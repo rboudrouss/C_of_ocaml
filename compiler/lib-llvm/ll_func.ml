@@ -30,10 +30,11 @@ open! Ll_prim
 (* Closures *)
 
 (* The start of the environment, and the position of the code pointer of
-   each function: two words each (its code pointer and its closure info), as
-   in bytecode *)
+   each function: its code pointer, its closure info, then, for an arity of
+   2 or more, its code pointer again (the layout of native code, which the
+   marshaler of the runtime expects) *)
 let closure_layout functions =
-  let size _ = 2 in
+  let size arity = if arity >= 2 then 3 else 2 in
   let rec layout pos l =
     match l with
     | [] -> assert false
@@ -54,6 +55,7 @@ let closure_prefix p functions =
     (List.map2 functions positions ~f:(fun (g, arity) pos ->
          let fn = Ll_data.Pointer ("@" ^ Var.Hashtbl.find p.fun_names g) in
          let code = [ fn; Ll_data.Word (closinfo ~arity ~delta:(startenv - pos)) ] in
+         let code = if arity >= 2 then code @ [ fn ] else code in
          if pos = 0
          then code
          else
