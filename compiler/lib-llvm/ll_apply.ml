@@ -193,7 +193,12 @@ declare ptr addrspace(1) @camll_ml_gc_ramp_up(ptr addrspace(1))
 declare ptr addrspace(1) @camll_domain_spawn(ptr addrspace(1), ptr addrspace(1))
 declare void @camll_fatal_uncaught(ptr addrspace(1)) noreturn
 
-define internal ptr addrspace(1) @camll_alloc(i64 %wosize, i64 %hd) #2 gc "statepoint-example" {
+; The allocations: calls of an allocation function for the optimizations
+; of LLVM (it removes those whose block is not used), then of [camll_alloc]
+; (see llvm_of_ocaml.ml)
+declare noalias ptr addrspace(1) @camll_alloc_fn(i64, i64) #4
+
+define ptr addrspace(1) @camll_alloc(i64 %wosize, i64 %hd) #2 gc "statepoint-example" {
 entry:
   %ds = load ptr, ptr @caml_state
   %ypp = getelementptr inbounds i8, ptr %ds, i64 8
@@ -268,6 +273,7 @@ attributes #0 = { nounwind "frame-pointer"="none" "no-realign-stack" }
 attributes #1 = { "gc-leaf-function" }
 attributes #2 = { alwaysinline nounwind }
 attributes #3 = { nounwind willreturn memory(none) "gc-leaf-function" }
+attributes #4 = { nounwind willreturn allockind("alloc") "alloc-family"="camll" memory(inaccessiblemem: readwrite) }
 
 !0 = !{!"branch_weights", i32 1, i32 2000}
 !1 = !{!"branch_weights", i32 2000, i32 1}

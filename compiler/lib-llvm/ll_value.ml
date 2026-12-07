@@ -65,7 +65,7 @@ let var ctx x =
 let alloc ctx ~wosize ~tag =
   let hd = Int64.(logor (shift_left (of_int wosize) 10) (of_int tag)) in
   if wosize <= 256
-  then ins ctx.b "call ptr addrspace(1) @camll_alloc(i64 %d, i64 %Ld)" wosize hd
+  then ins ctx.b "call ptr addrspace(1) @camll_alloc_fn(i64 %d, i64 %Ld)" wosize hd
   else (
     record_sp ctx;
     ins ctx.b "call ptr addrspace(1) @camll_alloc_shr(i64 %d, i64 %d)" wosize tag)

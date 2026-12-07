@@ -306,7 +306,14 @@ let read_file name =
    tail calls of the functions inlined into plain calls *)
 let mark_tail_calls ll =
   let b = Buffer.create (String.length ll + 65536) in
+  let alloc_fn = Str.regexp_string "@camll_alloc_fn(" in
   List.iter (String.split_on_char ~sep:'\n' ll) ~f:(fun l ->
+      (* The allocations left are made by [camll_alloc], inlined *)
+      let l =
+        if String.length l > 8 && String.equal (String.sub l ~pos:0 ~len:8) "declare "
+        then l
+        else Str.global_replace alloc_fn "@camll_alloc(" l
+      in
       (match Str.search_forward (Str.regexp_string " musttail call ") l 0 with
       | exception Not_found -> Buffer.add_string b l
       | _ ->
@@ -339,6 +346,7 @@ let () =
   let ccopts = ref [] in
   let keep = ref None in
   let runtime_object = ref None in
+  let trivial_size_set = ref false in
   let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
   let spec =
     [ ( "-o"
@@ -368,6 +376,16 @@ let () =
             exit 0)
       , "DIR Write the C runtime support to DIR and exit" )
     ; "--keep", Arg.String (fun s -> keep := Some s), "DIR Keep the intermediate files in DIR"
+    ; ( "--set"
+      , Arg.String
+          (fun s ->
+            match String.index_opt s '=' with
+            | Some i ->
+                let name = String.sub s ~pos:0 ~len:i in
+                if String.equal name "trivial-function-size" then trivial_size_set := true;
+                Config.Param.set name (String.sub s ~pos:(i + 1) ~len:(String.length s - i - 1))
+            | None -> raise (Arg.Bad "--set: expected NAME=VALUE"))
+      , "NAME=VALUE Set the parameter NAME of the optimizations" )
     ; "--debug", Arg.String Debug.enable, "NAME Enable the debug output NAME"
     ; "--enable", Arg.String (flag Config.Flag.enable), "OPT Enable the option OPT"
     ; "--disable", Arg.String (flag Config.Flag.disable), "OPT Disable the option OPT"
@@ -380,6 +398,9 @@ let () =
       Targetint.set_num_bits 63;
       (* A hack for the engines of WebAssembly *)
       Config.Flag.disable "loop-reentry";
+      (* Small functions are inlined at their calls: LLVM would inline them
+         anyway, after the optimizations of the intermediate code *)
+      if not !trivial_size_set then Config.Param.set "trivial-function-size" "8";
       register_primitives ();
       try
         let ll, sections = compile ~input_file ~profile:!profile in
@@ -417,7 +438,7 @@ let () =
           write_file (file "program.tail.ll") (mark_tail_calls (read_file (file "program.opt.ll")));
           run
             (Printf.sprintf
-               "%s -passes=rewrite-statepoints-for-gc %s -o %s"
+               "%s -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg),rewrite-statepoints-for-gc' %s -o %s"
                !opt
                (quote (file "program.tail.ll"))
                (quote (file "program.bc")));
