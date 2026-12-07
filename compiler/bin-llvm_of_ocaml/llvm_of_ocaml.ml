@@ -301,6 +301,10 @@ let read_file name =
   close_in ic;
   s
 
+(* The vectorizer of straight-line code runs after the statepoints are
+   made explicit: it would make vectors of values, which the rewriting of
+   statepoints of LLVM 23 does not handle *)
+
 (* The tail calls left after the optimizations need no statepoint: their
    frame is gone. They are marked once the inlining is done, which turns the
    tail calls of the functions inlined into plain calls *)
@@ -430,7 +434,7 @@ let () =
           let t = Timer.make () in
           run
             (Printf.sprintf
-               "%s -passes='default<O%d>' -S %s -o %s"
+               "%s -passes='default<O%d>' -vectorize-slp=false -S %s -o %s"
                !opt
                !level
                (quote (file "program.ll"))
@@ -438,7 +442,7 @@ let () =
           write_file (file "program.tail.ll") (mark_tail_calls (read_file (file "program.opt.ll")));
           run
             (Printf.sprintf
-               "%s -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg),rewrite-statepoints-for-gc' %s -o %s"
+               "%s -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine,simplifycfg)' %s -o %s"
                !opt
                (quote (file "program.tail.ll"))
                (quote (file "program.bc")));
