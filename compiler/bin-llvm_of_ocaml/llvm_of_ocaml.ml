@@ -402,6 +402,7 @@ let () =
       Targetint.set_num_bits 63;
       (* A hack for the engines of WebAssembly *)
       Config.Flag.disable "loop-reentry";
+      Config.Flag.enable "native-backend-type";
       (* Small functions are inlined at their calls: LLVM would inline them
          anyway, after the optimizations of the intermediate code *)
       if not !trivial_size_set then Config.Param.set "trivial-function-size" "8";
