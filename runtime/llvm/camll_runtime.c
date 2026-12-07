@@ -279,9 +279,8 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
   for (int j = first; j < n; j += 2) {
     int32_t b = camll_location_offset(&locs[j]);
     int32_t d = camll_location_offset(&locs[j + 1]);
-    if (b == d || d == 1) continue;
-    if (b == 1)
-      caml_fatal_error("llvm_of_ocaml: derived pointer of a constant");
+    /* (a pointer derived from static data does not move) */
+    if (b == d || d == 1 || b == 1) continue;
     ofs[nslots + 2 * nderived] = b;
     ofs[nslots + 2 * nderived + 1] = d;
     nderived++;
@@ -536,39 +535,18 @@ value camll_alloc_shr(mlsize_t wosize, tag_t tag)
 /****************************************************************/
 /* Write barrier */
 
-/* Whether the program has spawned a domain: until then, a single thread
-   runs OCaml code at a time, and the write barrier needs neither the fence
-   nor the release store of [caml_modify] */
-static int camll_domains_spawned;
+/* [caml_modify] of a field which is not in the minor heap (the generated
+   code handles the others) */
+void camll_modify(volatile value *fp, value val)
+{
+  caml_modify(fp, val);
+}
 
 extern value caml_domain_spawn(value callback, value term_sync);
 
 value camll_domain_spawn(value callback, value term_sync)
 {
-  camll_domains_spawned = 1;
   return caml_domain_spawn(callback, term_sync);
-}
-
-/* [caml_modify] of a field which is not in the minor heap */
-void camll_modify(volatile value *fp, value val)
-{
-  value old;
-  if (camll_domains_spawned) {
-    caml_modify(fp, val);
-    return;
-  }
-  old = *fp;
-  if (Is_block(old)) {
-    /* Already remembered */
-    if (Is_young(old)) {
-      *fp = val;
-      return;
-    }
-    caml_darken(Caml_state, old, 0);
-  }
-  if (Is_block(val) && Is_young(val))
-    Ref_table_add(&Caml_state->minor_tables->major_ref, fp);
-  *fp = val;
 }
 
 /****************************************************************/

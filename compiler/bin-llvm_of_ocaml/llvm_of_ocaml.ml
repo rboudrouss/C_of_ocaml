@@ -206,7 +206,16 @@ let stub_libraries ~ocaml_lib sections =
     | None -> [])
     @ [ ocaml_lib; Filename.concat ocaml_lib "stublibs" ]
   in
-  let dirs = dirs @ List.map dirs ~f:Filename.dirname in
+  (* The directories of the packages of the switch *)
+  let site = Filename.dirname ocaml_lib in
+  let packages =
+    try
+      Array.to_list (Sys.readdir site)
+      |> List.map ~f:(Filename.concat site)
+      |> List.filter ~f:(fun d -> try Sys.is_directory d with Sys_error _ -> false)
+    with Sys_error _ -> []
+  in
+  let dirs = dirs @ List.map dirs ~f:Filename.dirname @ packages in
   match section "DLLS" sections with
   | None -> []
   | Some s ->
@@ -218,7 +227,7 @@ let stub_libraries ~ocaml_lib sections =
             then String.sub s ~pos:n ~len:(String.length s - n)
             else s
           in
-          let base = strip "-l" (strip "-" base) in
+          let base = strip "-l" (strip "-" (strip ":" base)) in
           let base =
             if String.length base > 3 && String.equal (String.sub base ~pos:0 ~len:3) "dll"
             then String.sub base ~pos:3 ~len:(String.length base - 3)
@@ -232,6 +241,25 @@ let stub_libraries ~ocaml_lib sections =
           | None ->
               failwith
                 (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
+
+(* The configuration of the OCaml compiler in PATH (ocamlc -config) *)
+let ocaml_config () =
+  let ic = Unix.open_process_in "ocamlc -config" in
+  let rec read acc =
+    match input_line ic with
+    | exception End_of_file -> List.rev acc
+    | l -> (
+        match String.index_opt l ':' with
+        | Some i ->
+            read
+              (( String.sub l ~pos:0 ~len:i
+               , String.trim (String.sub l ~pos:(i + 1) ~len:(String.length l - i - 1)) )
+              :: acc)
+        | None -> read acc)
+  in
+  let l = read [] in
+  ignore (Unix.close_process_in ic);
+  l
 
 let compile ~input_file ~profile =
   let ic = open_in_bin input_file in
@@ -373,11 +401,10 @@ let () =
           write_file (file "program.ll") ll;
           List.iter Runtime_files.files ~f:(fun (name, contents) ->
               write_file (file name) contents);
-          let ocaml_lib =
-            let ic = Unix.open_process_in "ocamlfind ocamlc -where" in
-            let l = input_line ic in
-            ignore (Unix.close_process_in ic);
-            l
+          let config = ocaml_config () in
+          let ocaml_lib = Option.get (section "standard_library" config) in
+          let c_libraries =
+            Option.value ~default:"-lm -lpthread" (section "bytecomp_c_libraries" config)
           in
           let t = Timer.make () in
           run
@@ -421,14 +448,15 @@ let () =
           let libs = stub_libraries ~ocaml_lib sections in
           run
             (Printf.sprintf
-               "%s -no-pie -o %s %s %s %s %s %s -lm -lpthread -ldl"
+               "%s -no-pie -o %s %s %s %s %s %s %s -ldl"
                !cc
                (quote output)
                (quote (file "program.o"))
                (quote runtime)
                (String.concat ~sep:" " (List.map libs ~f:quote))
                (String.concat ~sep:" " (List.rev !cclibs))
-               (quote (Filename.concat ocaml_lib "libcamlrun.a")));
+               (quote (Filename.concat ocaml_lib "libcamlrun.a"))
+               c_libraries);
           if Option.is_none !keep
           then (
             Array.iter (Sys.readdir dir) ~f:(fun f -> Sys.remove (file f));
