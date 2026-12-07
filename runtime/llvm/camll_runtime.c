@@ -400,12 +400,13 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
                               struct camll_link *links)
 {
   if (CAMLL_UNLIKELY(camll_debug_stack < 0))
-    camll_debug_stack = getenv("CAMLL_DEBUG_STACK") != NULL;
+    camll_debug_stack =
+      getenv("CAMLL_DEBUG_STACK") != NULL ? atoi(getenv("CAMLL_DEBUG_STACK")) : 0;
   while (1) {
     while (sp != NULL) {
       struct camll_frame *f =
         camll_find_frame(*(uintptr_t *)(sp - sizeof(void *)));
-      if (CAMLL_UNLIKELY(camll_debug_stack)) {
+      if (CAMLL_UNLIKELY(camll_debug_stack > 1)) {
         fprintf(stderr, "sp %p ra %p", sp, *(void **)(sp - sizeof(void *)));
         if (f != NULL) {
           fprintf(stderr, " size %u slots", f->stack_size);
@@ -416,6 +417,14 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
         fprintf(stderr, "\n");
       }
       if (f == NULL) break;
+      if (CAMLL_UNLIKELY(camll_debug_stack))
+        for (int i = 0; i < f->nslots; i++) {
+          value v = *(value *)(sp + f->ofs[i]);
+          if (Is_block(v) && v != 0 && (v & 7) == 0 && Is_young(v)
+              && Wosize_val(v) > Max_young_wosize)
+            fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", v, sp,
+                    f->ofs[i], *(void **)(sp - sizeof(void *)));
+        }
       if (CAMLL_UNLIKELY(f->nderived > 0)) {
         intnat delta[f->nderived];
         int32_t *d = f->ofs + f->nslots;
