@@ -105,9 +105,11 @@ extern value *const camll_globals[];
 /* The code pointers of the partial applications, by arity left */
 extern const value camll_pap_code[];
 extern const intnat camll_max_arity;
-/* The stack maps of the generated code (sections .llvm_stackmaps),
-   ending with 0 */
-extern const uint8_t *const camll_stackmaps[];
+/* The stack maps of the generated code: the sections .llvm_stackmaps of its
+   object files, renamed by the driver so that the linker gives their
+   bounds */
+extern const uint8_t __start_camll_stackmaps[] __attribute__((weak));
+extern const uint8_t __stop_camll_stackmaps[] __attribute__((weak));
 
 /****************************************************************/
 /* Fibers
@@ -324,8 +326,8 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
 }
 
 /* Parse a stack map section into the table, or count its records when
-   [count] is not NULL */
-static void camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
+   [count] is not NULL; returns its end */
+static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
 {
   uint32_t nfun, nconst, nrec;
   const uint8_t *fun, *rec;
@@ -334,10 +336,7 @@ static void camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
   memcpy(&nfun, p + 4, 4);
   memcpy(&nconst, p + 8, 4);
   memcpy(&nrec, p + 12, 4);
-  if (count != NULL) {
-    *count += nrec;
-    return;
-  }
+  if (count != NULL) *count += nrec;
   fun = p + 16;
   rec = fun + 24 * nfun + 8 * nconst;
   for (uint32_t f = 0; f < nfun; f++) {
@@ -350,8 +349,10 @@ static void camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
       uint16_t nlocs, nlive;
       memcpy(&offset, rec + 8, 4);
       memcpy(&nlocs, rec + 14, 2);
-      camll_add_frame(addr + offset, stack_size,
-                      (const struct camll_stackmap_location *)(rec + 16), nlocs);
+      if (count == NULL)
+        camll_add_frame(addr + offset, stack_size,
+                        (const struct camll_stackmap_location *)(rec + 16),
+                        nlocs);
       rec += 16 + 12 * nlocs;
       if ((uintptr_t)rec % 8 != 0) rec += 4;
       memcpy(&nlive, rec + 2, 2);
@@ -359,19 +360,21 @@ static void camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
       if ((uintptr_t)rec % 8 != 0) rec += 4;
     }
   }
+  return rec;
 }
 
 static void camll_init_frames(void)
 {
   uintptr_t n = 0, size = 16;
-  for (const uint8_t *const *s = camll_stackmaps; *s != NULL; s++)
-    camll_parse_stackmap(*s, &n);
+  const uint8_t *p;
+  for (p = __start_camll_stackmaps; p < __stop_camll_stackmaps;)
+    p = camll_parse_stackmap(p, &n);
   while (size < 2 * n) size *= 2;
   camll_frames = calloc(size, sizeof(struct camll_frame));
   if (camll_frames == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
   camll_frames_mask = size - 1;
-  for (const uint8_t *const *s = camll_stackmaps; *s != NULL; s++)
-    camll_parse_stackmap(*s, NULL);
+  for (p = __start_camll_stackmaps; p < __stop_camll_stackmaps;)
+    p = camll_parse_stackmap(p, NULL);
 }
 
 /****************************************************************/

@@ -197,6 +197,36 @@ let run cmd =
 
 let quote = Filename.quote
 
+(* The number of processors *)
+let cpu_count () =
+  match open_in_text "/proc/cpuinfo" with
+  | exception Sys_error _ -> 1
+  | ic ->
+      let n = ref 0 in
+      (try
+         while true do
+           let l = input_line ic in
+           if String.length l > 9 && String.equal (String.sub l ~pos:0 ~len:9) "processor"
+           then incr n
+         done
+       with End_of_file -> ());
+      close_in ic;
+      max 1 !n
+
+(* Run the commands at once *)
+let run_parallel cmds =
+  let verbose = Option.is_some (Sys.getenv_opt "LLVM_OF_OCAML_VERBOSE") in
+  let pids =
+    List.map cmds ~f:(fun cmd ->
+        if verbose then prerr_endline cmd;
+        Unix.create_process "/bin/sh" [| "/bin/sh"; "-c"; cmd |] Unix.stdin Unix.stdout Unix.stderr,
+        cmd)
+  in
+  List.iter pids ~f:(fun (pid, cmd) ->
+      match Unix.waitpid [] pid with
+      | _, Unix.WEXITED 0 -> ()
+      | _ -> failwith (Printf.sprintf "llvm_of_ocaml: command failed: %s" cmd))
+
 (* The static libraries of the C stubs of the shared libraries the
    bytecode executable loads (dllNAME.so -> libNAME.a) *)
 let stub_libraries ~ocaml_lib sections =
@@ -349,6 +379,8 @@ let () =
   let cc = ref "clang" in
   let opt = ref "opt" in
   let llc = ref "llc" in
+  let llvm_split = ref "llvm-split" in
+  let jobs = ref (min 8 (cpu_count ())) in
   let level = ref 3 in
   let cclibs = ref [] in
   let ccopts = ref [] in
@@ -371,6 +403,7 @@ let () =
     ; "--cc", Arg.Set_string cc, "CC The C compiler and linker (default clang)"
     ; "--opt-tool", Arg.Set_string opt, "OPT The LLVM optimizer (default opt)"
     ; "--llc", Arg.Set_string llc, "LLC The LLVM compiler (default llc)"
+    ; "-j", Arg.Set_int jobs, "N Compile N parts of a large program in parallel"
     ; "-cclib", Arg.String (fun s -> cclibs := s :: !cclibs), "OPT Pass OPT to the linker"
     ; "-ccopt", Arg.String (fun s -> ccopts := s :: !ccopts), "OPT Pass OPT to the C compiler"
     ; ( "--runtime-object"
@@ -453,13 +486,34 @@ let () =
                (quote (file "program.bc")));
           if times () then Format.eprintf "  opt: %a@." Timer.print t;
           let t = Timer.make () in
-          run
-            (Printf.sprintf
-               "%s -O%d -relocation-model=static -filetype=obj %s -o %s"
-               !llc
-               !level
-               (quote (file "program.bc"))
-               (quote (file "program.o")));
+          (* Large programs are split, the parts compiled in parallel *)
+          let bitcode = file "program.bc" in
+          let parts =
+            if !jobs > 1 && (Unix.stat bitcode).Unix.st_size > 1_000_000
+            then (
+              run
+                (Printf.sprintf
+                   "%s -j %d -o %s %s"
+                   !llvm_split
+                   !jobs
+                   (quote (file "part"))
+                   (quote bitcode));
+              List.init ~len:!jobs ~f:(fun i -> file (Printf.sprintf "part%d" i)))
+            else [ bitcode ]
+          in
+          let objects = List.map parts ~f:(fun f -> f ^ ".o") in
+          run_parallel
+            (List.map2 parts objects ~f:(fun f o ->
+                 (* The stack maps, in a section whose bounds the linker gives *)
+                 Printf.sprintf
+                   "%s -O%d -relocation-model=static -filetype=obj %s -o %s && objcopy \
+                    --rename-section \
+                    .llvm_stackmaps=camll_stackmaps,alloc,load,readonly,data,contents %s"
+                   !llc
+                   !level
+                   (quote f)
+                   (quote o)
+                   (quote o)));
           if times () then Format.eprintf "  llc: %a@." Timer.print t;
           let runtime =
             match !runtime_object with
@@ -481,7 +535,7 @@ let () =
                "%s -no-pie -o %s %s %s %s %s %s %s -ldl"
                !cc
                (quote output)
-               (quote (file "program.o"))
+               (String.concat ~sep:" " (List.map objects ~f:quote))
                (quote runtime)
                (String.concat ~sep:" " (List.map libs ~f:quote))
                (String.concat ~sep:" " (List.rev !cclibs))

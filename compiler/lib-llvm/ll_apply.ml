@@ -158,7 +158,6 @@ declare i64 @llvm.bswap.i64(i64)
 @caml_int64_ops = external global i8
 @caml_int32_ops = external global i8
 @caml_nativeint_ops = external global i8
-@__LLVM_StackMaps = external global i8
 
 declare ptr addrspace(1) @caml_atom(i64) #3
 declare void @camll_alloc_gc(i64)

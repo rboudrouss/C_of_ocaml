@@ -306,8 +306,6 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
     (String.concat
        ~sep:", "
        (List.map global_list ~f:(fun x -> "ptr @" ^ Var.Hashtbl.find globals x) @ [ "ptr null" ]));
-  Buffer.add_string tables
-    "@camll_stackmaps = constant [2 x ptr] [ ptr @__LLVM_StackMaps, ptr null ]\n";
   List.iter global_list ~f:(fun x ->
       Printf.bprintf
         out.data
