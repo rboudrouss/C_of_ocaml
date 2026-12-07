@@ -476,6 +476,13 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let i = ins b "trunc i64 %s to i16" (untag b (arg Tag 0)) in
               Tag, tag_int b (ins b "zext i16 %s to i64" (ins b "call i16 @llvm.bswap.i16(i16 %s)" i))
           | "caml_neg_float", 1 -> Dbl, ins b "fneg double %s" (arg Dbl 0)
+          | "caml_gc_minor_words", 1 ->
+              (* The unboxed version of the native runtime *)
+              Ll_data.declare
+                ctx.p.out
+                "caml_gc_minor_words_unboxed"
+                "declare double @caml_gc_minor_words_unboxed()";
+              Dbl, ins b "call double @caml_gc_minor_words_unboxed() %s" leaf
           | "caml_float_of_int", 1 -> Dbl, ins b "sitofp i64 %s to double" (untag b (arg Tag 0))
           | "caml_int_of_float", 1 ->
               Tag, tag_int b (ins b "freeze i64 %s" (ins b "fptosi double %s to i64" (arg Dbl 0)))

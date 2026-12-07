@@ -97,6 +97,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel closures =
   in
   Typing.reset ();
   C_primitives.register_typing_primitives ();
+  Typing.register_prim "caml_gc_minor_words" ~unbox:false (Number (Float, Unboxed));
   Typing.prepare ~global_flow_state p;
   let fun_info = Call_graph_analysis.f p global_flow_info in
   let boxed =
