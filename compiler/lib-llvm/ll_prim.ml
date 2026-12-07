@@ -117,6 +117,13 @@ let string_length ctx s =
   let byte = ins ctx.b "load i8, ptr addrspace(1) %s" (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 %s" s last) in
   ins ctx.b "sub i64 %s, %s" last (ins ctx.b "zext i8 %s to i64" byte)
 
+(* An access of [width] bytes at [i] (untagged) *)
+let bytes_access_check ctx traps s i width =
+  let last = ins ctx.b "sub i64 %s, %d" (string_length ctx s) width in
+  let neg = ins ctx.b "icmp slt i64 %s, 0" i in
+  let over = ins ctx.b "icmp sgt i64 %s, %s" i last in
+  guard ctx traps (ins ctx.b "or i1 %s, %s" neg over) "camll_raise_bound_error"
+
 let byte_addr ctx s i = ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 %s" s i
 
 let noraise_primitives = C_primitives.noraise_primitives
@@ -383,8 +390,7 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let w = if Char.equal name.[String.length name - 1] '2' then 4 else 8 in
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
-              let len = ins b "sub i64 %s, %d" (string_length ctx s) (w - 1) in
-              bound_check ctx traps i len;
+              bytes_access_check ctx traps s i w;
               let r = if w = 4 then I32 else I64 in
               r, ins b "load %s, ptr addrspace(1) %s, align 1" (lltype r) (byte_addr ctx s i)
           | ("caml_bytes_set32" | "caml_bytes_set64"), 3 ->
@@ -393,23 +399,20 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let v = arg r 2 in
-              let len = ins b "sub i64 %s, %d" (string_length ctx s) (w - 1) in
-              bound_check ctx traps i len;
+              bytes_access_check ctx traps s i w;
               emitf b "store %s %s, ptr addrspace(1) %s, align 1" (lltype r) v (byte_addr ctx s i);
               Val, val_unit
           | ("caml_string_get16" | "caml_bytes_get16"), 2 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
-              let len = ins b "sub i64 %s, 1" (string_length ctx s) in
-              bound_check ctx traps i len;
+              bytes_access_check ctx traps s i 2;
               let v = ins b "load i16, ptr addrspace(1) %s, align 1" (byte_addr ctx s i) in
               Tag, tag_int b (ins b "zext i16 %s to i64" v)
           | "caml_bytes_set16", 3 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let v = ins b "trunc i64 %s to i16" (untag b (arg Tag 2)) in
-              let len = ins b "sub i64 %s, 1" (string_length ctx s) in
-              bound_check ctx traps i len;
+              bytes_access_check ctx traps s i 2;
               emitf b "store i16 %s, ptr addrspace(1) %s, align 1" v (byte_addr ctx s i);
               Val, val_unit
           | "%identity", 1 -> Val, arg Val 0
