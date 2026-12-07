@@ -443,7 +443,7 @@ let () =
           write_file (file "program.tail.ll") (mark_tail_calls (read_file (file "program.opt.ll")));
           run
             (Printf.sprintf
-               "%s -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine,simplifycfg)' %s -o %s"
+               "%s -passes='always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine<no-verify-fixpoint>,simplifycfg)' %s -o %s"
                !opt
                (quote (file "program.tail.ll"))
                (quote (file "program.bc")));
