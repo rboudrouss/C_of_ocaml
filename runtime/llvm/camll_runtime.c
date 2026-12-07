@@ -1343,31 +1343,24 @@ value camll_resume(value stack, value f, value arg, value tail)
 }
 
 /* [%perform]: give the parent its effect handler to call with the
-   effect, the continuation and the running fiber. Returns the closure to
-   call once resumed. */
-value camll_perform(value eff)
+   effect, the continuation (allocated by the generated code) and the
+   running fiber. Returns the closure to call once resumed. */
+value camll_perform(value eff, value cont)
 {
-  CAMLparam1(eff);
-  CAMLlocal1(cont);
-  struct camll_fiber *self = camll_running;
-  if (self->parent == NULL) {
+  struct camll_fiber *self = camll_running, *parent = self->parent;
+  if (parent == NULL) {
     value exn = caml_make_unhandled_effect_exn(eff);
-    CAMLreturn(Make_exception_result(exn));
+    return Make_exception_result(exn);
   }
-  cont = caml_alloc_small(2, Cont_tag);
   Field(cont, 0) = Val_ptr(self);
   Field(cont, 1) = Val_ptr(self);
-  {
-    struct camll_fiber *parent = self->parent;
-    self->parent = NULL;
-    camll_msg_fn = self->heff;
-    camll_msg[0] = eff;
-    camll_msg[1] = cont;
-    camll_msg[2] = Val_ptr(self);
-    camll_msg_n = 3;
-    CAMLdrop;
-    camll_switch_to(parent);
-  }
+  self->parent = NULL;
+  camll_msg_fn = self->heff;
+  camll_msg[0] = eff;
+  camll_msg[1] = cont;
+  camll_msg[2] = Val_ptr(self);
+  camll_msg_n = 3;
+  camll_switch_to(parent);
   return camll_take_message();
 }
 

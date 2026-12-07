@@ -162,6 +162,16 @@ let effect_call ctx traps name args ~tail =
     | "%perform" -> "camll_perform"
     | _ -> "camll_reperform"
   in
+  (* The continuation of [%perform], allocated here, filled by the runtime *)
+  let args =
+    if String.equal name "%perform"
+    then (
+      let cont = alloc ctx ~wosize:2 ~tag:Obj.cont_tag in
+      store_field b cont 0 val_unit;
+      store_field b cont 1 val_unit;
+      args @ [ cont ])
+    else args
+  in
   record_sp ctx;
   let h =
     ins b "call ptr addrspace(1) @%s(%s)" fn (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))

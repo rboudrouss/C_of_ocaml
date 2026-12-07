@@ -215,9 +215,18 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
   ( rr
   , ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" (lltype rr) fast_result fast_label slow_result slow_label )
 
-let noraise_primitives = C_primitives.noraise_primitives
+(* The effect handlers of the runtime of llvm_of_ocaml (fiber.c is
+   replaced) *)
+let fiber_primitives =
+  [ "caml_continuation_use_noexc"; "caml_continuation_use_and_update_handler_noexc" ]
 
-let nogc_primitives = C_primitives.nogc_primitives
+let noraise_primitives =
+  List.fold_left fiber_primitives ~init:C_primitives.noraise_primitives ~f:(fun s p ->
+      StringSet.add p s)
+
+let nogc_primitives =
+  List.fold_left fiber_primitives ~init:C_primitives.nogc_primitives ~f:(fun s p ->
+      StringSet.add p s)
 
 let float_binops =
   [ "caml_add_float", "fadd"; "caml_sub_float", "fsub"; "caml_mul_float", "fmul"; "caml_div_float", "fdiv" ]
