@@ -710,6 +710,12 @@ let eval_instr update_count inline_constant ~target info i =
           incr update_count;
           [ Let (x, c) ]
       | None -> [ i ])
+  | Let (x, Prim (Extern ("caml_sys_const_backend_type", _), [ _ ]))
+    when Config.Flag.native_backend_type () ->
+      let c = Constant (Int Targetint.zero) in
+      Flow.Info.update_def info x c;
+      incr update_count;
+      [ Let (x, c) ]
   | Let (x, Prim (Extern ("caml_sys_const_backend_type", _), [ _ ])) ->
       let jsoo = Code.Var.fresh () in
       let backend_name =

@@ -107,6 +107,10 @@ module Flag : sig
 
   val apply_fusion : unit -> bool
 
+  val native_backend_type : unit -> bool
+  (** [Sys.backend_type] is [Native] (native code through the runtime of
+      OCaml) *)
+
   val enable : string -> unit
 
   val disable : string -> unit

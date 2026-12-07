@@ -144,6 +144,8 @@ module Flag = struct
   let loop_reentry = o ~name:"loop-reentry" ~default:true
 
   let apply_fusion = o ~name:"apply-fusion" ~default:true
+
+  let native_backend_type = o ~name:"native-backend-type" ~default:false
 end
 
 module Param = struct
