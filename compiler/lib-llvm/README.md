@@ -1,0 +1,98 @@
+# The LLVM backend of llvm_of_ocaml
+
+`llvm_of_ocaml program.bc -o program` compiles an OCaml bytecode executable
+to native code through LLVM. The bytecode goes through the optimizations of
+js_of_ocaml (`compiler/lib`, target `C`), the passes and analyses of the C
+backend (`compiler/lib-c`: closure conversion, globals, typing of unboxed
+numbers), then this library translates it into LLVM IR. The executable is
+linked with the bytecode runtime of OCaml (`libcamlrun.a`) without its
+interpreter, and with `runtime/llvm/camll_runtime.c`, which replaces the
+parts of the runtime tied to the interpreter (`interp.c`, `callback.c`,
+`backtrace_byt.c`, `meta.c`, `dynlink.c`) and to its stacks (`fiber.c`).
+The C stubs of the libraries are the static libraries of their bytecode
+stubs (`dllNAME.so` in the executable: `libNAME.a`).
+
+## Modules
+
+- `ll_ir.ml`: the text of LLVM IR, the representations of the values, a
+  builder of function bodies, the calling convention.
+- `ll_data.ml`: static data (constants, closed closures, locations of
+  backtraces) and declarations.
+- `ll_ctx.ml`: what is known of the program, the context of a function.
+- `ll_value.ml`: variables, conversions between representations,
+  allocations, exceptions, edges between blocks.
+- `ll_prim.ml`: the primitives.
+- `ll_func.ml`: closures, applications, effect handlers, instructions,
+  functions.
+- `ll_apply.ml`: the application functions (`camll_applyN`, partial
+  applications, `camll_call_exact`), the prelude of the IR.
+- `ll_generate.ml`: the entry point: static data, typing, the functions
+  translated twice (to find those which cannot raise), the tables of the
+  runtime.
+
+## Conventions
+
+- **Values** are pointers of address space 1 (`ptr addrspace(1)`), which the
+  data layout declares non-integral, so that LLVM never turns them into
+  integers. Variables known to hold integers are `i64` (tagged), numbers
+  that the typing unboxes are `double`, `i64` or `i32`.
+
+- **Garbage collection**: functions have the GC strategy
+  `statepoint-example`. After the optimizations, `rewrite-statepoints-for-gc`
+  makes each call which may trigger a GC a statepoint: the values live
+  across it are spilled to the frame, and recorded in the stack maps
+  (`.llvm_stackmaps`), with their relocated versions read back after it.
+  Before each call of C code which may trigger a GC (or call OCaml code, or
+  switch fibers), the code stores its stack pointer in the running fiber
+  (`last_sp`). The runtime finds the frames of the generated code from
+  there: the return address below the stack pointer of a frame gives its
+  stack map record (size of the frame, offsets of the values), and the
+  stack pointer of its caller is past its frame and return address. This
+  needs every frame to have its size: arguments are never passed on the
+  stack (see below), and stacks are never realigned (`no-realign-stack`).
+  A call from C into generated code starts a new segment of frames, linked
+  to the previous one.
+
+- **Calling convention**: OCaml functions are `tailcc` (guaranteed tail
+  calls, `musttail`), with their arguments then their closure. Beyond 5
+  arguments, the others go through a thread-local array (`camll_args`)
+  read by the callee on entry, so that no argument is on the stack. Tail
+  calls cannot be statepoints: once the inlining is done, the driver marks
+  those left `gc-leaf-function`.
+
+- **Exceptions** are returned: a function raising `exn` returns
+  `exn + 2` (an exception result, `Is_exception_result`), and each call site
+  of a function which may raise checks the result. The functions which
+  cannot raise are found by a first translation of the program; they may
+  then return unboxed numbers. C primitives which may raise are called
+  through wrappers (`camll_ccallN`) turning their `longjmp` into an
+  exception result.
+
+- **Allocations** are calls of an allocation function (`allockind`) during
+  the optimizations, which LLVM may remove, then inline code bumping the
+  minor heap pointer (`camll_alloc`), whose slow path calls the runtime.
+
+- **Closures** have the layout of native code (code pointer, closure info,
+  code pointer again for an arity of 2 or more), as the marshaler of the
+  runtime expects. Unknown calls go through `camll_applyN`, which checks the
+  arity, and makes partial applications or over-applications.
+
+- **Effect handlers**: each fiber has a native stack of its own. Switching
+  fibers (`camll_swap`) saves the callee-saved registers and the stack
+  pointer, and restores those of the other fiber, which gets the closure to
+  call and its arguments (a handler, or the function resuming the
+  continuation); the generated code makes the call, as a tail call where
+  the primitive is in tail position.
+
+- **Stacks**: the program runs on a stack of the size of the stacks of
+  OCaml 5 (`OCAMLRUNPARAM=l`). Blocks which make calls compare the stack
+  pointer with a limit first, and raise `Stack_overflow` below.
+
+## The driver
+
+`compiler/bin-llvm_of_ocaml/llvm_of_ocaml.ml`: `opt -passes=default<O3>`
+(without the vectorization of straight-line code), the marking of the tail
+calls and of the allocations left, `opt` (inlining of the allocations,
+statepoints, then vectorization), `llc -relocation-model=static`, and a link
+with `clang -no-pie`. `--keep DIR` keeps the intermediate files;
+`LLVM_OF_OCAML_VERBOSE=1` prints the commands.
