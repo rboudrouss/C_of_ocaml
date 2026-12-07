@@ -139,8 +139,11 @@ struct camll_fiber {
   struct camll_fiber *parent;
   value hval, hexn, heff;   /* Handlers */
   char *saved_sp;           /* Native stack pointer while suspended */
+  /* The local roots of the C functions of the fiber while suspended (those
+     of the running fibers are in their domain state) */
   struct caml__roots_block *local_roots;
   struct caml_exception_context *external_raise;
+  int running;
   char *stack;              /* Its native stack ([NULL]: the main one) */
   uintptr_t stack_limit;
   size_t stack_size;
@@ -459,6 +462,14 @@ void caml_scan_stack(scanning_action f, scanning_action_flags fflags,
   for (struct camll_fiber *fb = (struct camll_fiber *)stack; fb != NULL;
        fb = fb->parent) {
     camll_scan_frames(f, fdata, fb->last_sp, fb->links);
+    if (!fb->running)
+      for (struct caml__roots_block *lr = fb->local_roots; lr != NULL;
+           lr = lr->next)
+        for (int i = 0; i < lr->ntables; i++)
+          for (int j = 0; j < lr->nitems; j++) {
+            value *p = &(lr->tables[i][j]);
+            if (*p != 0) f(fdata, *p, p);
+          }
     if (Is_block(fb->hval)) f(fdata, fb->hval, &fb->hval);
     if (Is_block(fb->hexn)) f(fdata, fb->hexn, &fb->hexn);
     if (Is_block(fb->heff)) f(fdata, fb->heff, &fb->heff);
@@ -1168,6 +1179,8 @@ static void camll_switch_to(struct camll_fiber *to)
   struct camll_fiber *from = camll_running;
   from->local_roots = Caml_state->local_roots;
   from->external_raise = Caml_state->external_raise;
+  from->running = 0;
+  to->running = 1;
   camll_running = to;
   camll_stack_limit = to->stack_limit;
   Caml_state->current_stack = (struct stack_info *)to;
@@ -1237,6 +1250,7 @@ static struct camll_fiber *camll_new_fiber(void)
   f->parent = NULL;
   f->local_roots = NULL;
   f->external_raise = NULL;
+  f->running = 0;
   f->next_free = NULL;
   f->id = atomic_fetch_add(&camll_fiber_id, 1);
   return f;
@@ -1287,6 +1301,7 @@ struct stack_info *caml_alloc_main_stack(uintnat init_wsize)
   (void)init_wsize;
   if (f == NULL) return NULL;
   f->hval = f->hexn = f->heff = Val_unit;
+  f->running = 1;
   return (struct stack_info *)f;
 }
 
@@ -1434,6 +1449,20 @@ value camll_reperform(value eff, value cont, value tail)
     if (Ptr_val(stack) == NULL)
       return camll_ccall0((camll_prim0)caml_raise_continuation_already_resumed);
     return camll_resume(stack, camll_raise_closure, exn, tail);
+  }
+  /* The frames of the running fiber, which go to the continuation, may
+     hold values of the minor heap: the continuation must be in the minor
+     heap too, so that the minor GC scans its fibers when promoting it
+     (OCaml pops the frames of the handler first) */
+  if (!Is_young(cont)) {
+    CAMLparam2(eff, cont);
+    CAMLlocal1(young);
+    young = caml_alloc_small(2, Cont_tag);
+    Field(young, 0) = Field(cont, 0);
+    Field(young, 1) = Field(cont, 1);
+    Field(cont, 0) = Val_ptr(NULL);
+    cont = young;
+    CAMLdrop;
   }
   self->parent = NULL;
   cont_tail->parent = self;
