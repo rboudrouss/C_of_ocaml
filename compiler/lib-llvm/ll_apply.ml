@@ -1,0 +1,259 @@
+(* Llvm_of_ocaml compiler
+ * http://www.ocsigen.org/js_of_ocaml/
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, with linking exception;
+ * either version 2.1 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ *)
+
+
+(* The functions of the applications ([camll_applyN], the partial
+   applications, [camll_call_exact]) and the IR prelude *)
+
+open! Stdlib
+open! Ll_ir
+
+let gc = "#0 gc \"statepoint-example\""
+
+let args_list n prefix = List.init ~len:n ~f:(fun i -> Printf.sprintf "%s%d" prefix i)
+
+let arity b f =
+  let ci = ins b "load i64, ptr addrspace(1) %s" (field_addr b f 1) in
+  ins b "ashr i64 %s, 56" ci
+
+let finish b buf =
+  output b buf;
+  Buffer.add_string buf "}\n\n"
+
+(* The arguments [a0], [a1]... as parameters of a function, loaded if
+   extra *)
+let params b n = receive_params b (List.map (args_list n "%a") ~f:(fun a -> vt, a))
+
+let typed l = List.map l ~f:(fun v -> vt, v)
+
+(* [camll_applyN a0 ... aN-1 f]: [f] applied to [N] arguments *)
+let apply buf n =
+  let b = create () in
+  let args = args_list n "%a" in
+  let ptext = params b n (vt, "%f") in
+  let ar = arity b "%f" in
+  let c = ins b "icmp eq i64 %s, %d" ar n in
+  emitf b "br i1 %s, label %%exact, label %%slow, !prof !1" c;
+  switch_to b "exact";
+  let code = ins b "load ptr, ptr addrspace(1) %%f" in
+  let r = ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed args) (vt, "%f")) in
+  emitf b "ret %s %s" vt r;
+  switch_to b "slow";
+  emitf
+    b
+    "switch i64 %s, label %%partial [ %s ]"
+    ar
+    (String.concat
+       ~sep:" "
+       (List.init ~len:(n - 1) ~f:(fun k -> Printf.sprintf "i64 %d, label %%over%d" (k + 1) (k + 1))));
+  for k = 1 to n - 1 do
+    switch_to b (Printf.sprintf "over%d" k);
+    let first, rest = List.take k args in
+    let code = ins b "load ptr, ptr addrspace(1) %%f" in
+    let r = ins b "call tailcc %s %s(%s)" vt code (pass_args b (typed first) (vt, "%f")) in
+    let ri = to_int b r in
+    let e = ins b "icmp eq i64 %s, 2" (ins b "and i64 %s, 3" ri) in
+    emitf b "br i1 %s, label %%exn%d, label %%next%d, !prof !0" e k k;
+    switch_to b (Printf.sprintf "exn%d" k);
+    emitf b "ret %s %s" vt r;
+    switch_to b (Printf.sprintf "next%d" k);
+    let r' =
+      ins b "musttail call tailcc %s @camll_apply%d(%s)" vt (n - k) (pass_args b (typed rest) (vt, r))
+    in
+    emitf b "ret %s %s" vt r'
+  done;
+  switch_to b "partial";
+  let a = alloca b (Printf.sprintf "[%d x %s]" n vt) in
+  List.iteri args ~f:(fun i x ->
+      emitf b "store %s %s, ptr %s" vt x (ins b "getelementptr %s, ptr %s, i64 %d" vt a i));
+  let sp = ins b "call ptr @llvm.stacksave.p0()" in
+  emitf b "store ptr %s, ptr @camll_last_sp" sp;
+  let r = ins b "call %s @camll_apply_slow(%s %%f, i64 %d, ptr %s)" vt vt n a in
+  emitf b "ret %s %s" vt r;
+  Printf.bprintf buf "define internal tailcc %s @camll_apply%d(%s) %s {\n" vt n ptext gc;
+  finish b buf
+
+(* The code of a partial application of arity [m] left: the function is
+   applied to the arguments of the closure, then to the [m] arguments *)
+let pap buf ~max_arity m =
+  let b = create () in
+  let args = args_list m "%a" in
+  let ptext = params b m (vt, "%self") in
+  let f = load_field b "%self" 2 in
+  let n = ins b "sub i64 %s, 3" (wosize b "%self") in
+  let cases = List.init ~len:(max_arity - m) ~f:(fun k -> k + 1) in
+  emitf
+    b
+    "switch i64 %s, label %%default [ %s ]"
+    n
+    (String.concat ~sep:" " (List.map cases ~f:(fun k -> Printf.sprintf "i64 %d, label %%n%d" k k)));
+  List.iter cases ~f:(fun k ->
+      switch_to b (Printf.sprintf "n%d" k);
+      let given = List.init ~len:k ~f:(fun i -> load_field b "%self" (3 + i)) in
+      let code = ins b "load ptr, ptr addrspace(1) %s" f in
+      let r =
+        ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed (given @ args)) (vt, f))
+      in
+      emitf b "ret %s %s" vt r);
+  switch_to b "default";
+  emit b "unreachable";
+  Printf.bprintf buf "define internal tailcc %s @camll_pap%d(%s) %s {\n" vt m ptext gc;
+  finish b buf
+
+(* [camll_call_exact f n args], called by the runtime *)
+let call_exact buf ~max_arity =
+  let b = create () in
+  emitf
+    b
+    "switch i64 %%n, label %%default [ %s ]"
+    (String.concat
+       ~sep:" "
+       (List.init ~len:max_arity ~f:(fun k -> Printf.sprintf "i64 %d, label %%n%d" (k + 1) (k + 1))));
+  for k = 1 to max_arity do
+    switch_to b (Printf.sprintf "n%d" k);
+    let args =
+      List.init ~len:k ~f:(fun i ->
+          ins b "load %s, ptr %s" vt (ins b "getelementptr %s, ptr %%args, i64 %d" vt i))
+    in
+    let code = ins b "load ptr, ptr addrspace(1) %%f" in
+    let r = ins b "call tailcc %s %s(%s)" vt code (pass_args b (typed args) (vt, "%f")) in
+    emitf b "ret %s %s" vt r
+  done;
+  switch_to b "default";
+  emit b "unreachable";
+  Printf.bprintf buf "define %s @camll_call_exact(%s %%f, i64 %%n, ptr %%args) %s {\n" vt vt gc;
+  finish b buf
+
+let prelude =
+  {|declare ptr @llvm.stacksave.p0()
+declare i16 @llvm.bswap.i16(i16)
+declare i32 @llvm.bswap.i32(i32)
+declare i64 @llvm.bswap.i64(i64)
+
+@caml_state = external thread_local(initialexec) global ptr
+@camll_args = external thread_local(initialexec) global [256 x i64]
+@camll_last_sp = external thread_local(initialexec) global ptr
+@caml_global_data = external global ptr addrspace(1)
+@caml_int64_ops = external global i8
+@caml_int32_ops = external global i8
+@caml_nativeint_ops = external global i8
+@__LLVM_StackMaps = external global i8
+
+declare ptr addrspace(1) @caml_atom(i64) #3
+declare void @camll_alloc_gc(i64)
+declare ptr addrspace(1) @camll_alloc_shr(i64, i64)
+declare void @caml_initialize(ptr addrspace(1), ptr addrspace(1))
+declare void @caml_modify(ptr addrspace(1), ptr addrspace(1))
+declare void @camll_modify(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccall0(ptr)
+declare ptr addrspace(1) @camll_ccall1(ptr, ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccall2(ptr, ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccall3(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccall4(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccall5(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
+declare ptr addrspace(1) @camll_raise_zero_divide()
+declare ptr addrspace(1) @camll_raise_bound_error()
+declare ptr addrspace(1) @camll_raise_unhandled_effect()
+declare ptr addrspace(1) @camll_apply_slow(ptr addrspace(1), i64, ptr)
+declare ptr addrspace(1) @camll_string_concat(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_format_int(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_create_bytes(ptr addrspace(1))
+declare ptr addrspace(1) @camll_int_of_string(ptr addrspace(1))
+declare ptr addrspace(1) @camll_compare(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_equal(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_notequal(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_lessthan(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_lessequal(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_greaterthan(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_greaterequal(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_oo_cache_id()
+declare ptr addrspace(1) @camll_get_cached_method(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_alloc_dummy_function(ptr addrspace(1), ptr addrspace(1))
+declare ptr addrspace(1) @camll_ml_gc_ramp_up(ptr addrspace(1))
+declare ptr addrspace(1) @camll_domain_spawn(ptr addrspace(1), ptr addrspace(1))
+declare void @camll_fatal_uncaught(ptr addrspace(1)) noreturn
+
+define internal ptr addrspace(1) @camll_alloc(i64 %wosize, i64 %hd) #2 gc "statepoint-example" {
+entry:
+  %ds = load ptr, ptr @caml_state
+  %ypp = getelementptr inbounds i8, ptr %ds, i64 8
+  %yp = load ptr, ptr %ypp
+  %bytes = shl i64 %wosize, 3
+  %neg = sub i64 -8, %bytes
+  %np = getelementptr i8, ptr %yp, i64 %neg
+  store ptr %np, ptr %ypp
+  %lim = load atomic i64, ptr %ds monotonic, align 8
+  %npi = ptrtoint ptr %np to i64
+  %c = icmp ult i64 %npi, %lim
+  br i1 %c, label %gc, label %ok, !prof !0
+gc:
+  %sp = call ptr @llvm.stacksave.p0()
+  store ptr %sp, ptr @camll_last_sp
+  call void @camll_alloc_gc(i64 %wosize)
+  %yp2 = load ptr, ptr %ypp
+  br label %ok
+ok:
+  %p = phi ptr [ %np, %entry ], [ %yp2, %gc ]
+  store i64 %hd, ptr %p
+  %pi = ptrtoint ptr %p to i64
+  %vi = add i64 %pi, 8
+  %v = inttoptr i64 %vi to ptr addrspace(1)
+  ret ptr addrspace(1) %v
+}
+
+define internal void @camll_modify_field(ptr addrspace(1) %fp, ptr addrspace(1) %v) #2 {
+entry:
+  %vi = ptrtoint ptr addrspace(1) %v to i64
+  %old = load i64, ptr addrspace(1) %fp
+  %both = and i64 %vi, %old
+  %li = and i64 %both, 1
+  %ints = icmp ne i64 %li, 0
+  br i1 %ints, label %store, label %check
+check:
+  %ds = load ptr, ptr @caml_state
+  %ysp = getelementptr inbounds i8, ptr %ds, i64 16
+  %ysi = load i64, ptr %ysp
+  %ys = inttoptr i64 %ysi to ptr addrspace(1)
+  %yep = getelementptr inbounds i8, ptr %ds, i64 24
+  %yei = load i64, ptr %yep
+  %ye = inttoptr i64 %yei to ptr addrspace(1)
+  %y1 = icmp ult ptr addrspace(1) %fp, %ye
+  %y2 = icmp ugt ptr addrspace(1) %fp, %ys
+  %young = and i1 %y1, %y2
+  br i1 %young, label %store, label %slow
+store:
+  store ptr addrspace(1) %v, ptr addrspace(1) %fp
+  ret void
+slow:
+  call void @camll_modify(ptr addrspace(1) %fp, ptr addrspace(1) %v) #1
+  ret void
+}
+
+|}
+
+let epilogue =
+  {|
+attributes #0 = { nounwind "frame-pointer"="none" }
+attributes #1 = { "gc-leaf-function" }
+attributes #2 = { alwaysinline nounwind }
+attributes #3 = { nounwind willreturn memory(none) "gc-leaf-function" }
+
+!0 = !{!"branch_weights", i32 1, i32 2000}
+!1 = !{!"branch_weights", i32 2000, i32 1}
+|}

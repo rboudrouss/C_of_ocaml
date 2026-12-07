@@ -1,0 +1,441 @@
+(* Llvm_of_ocaml compiler
+ * http://www.ocsigen.org/js_of_ocaml/
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, with linking exception;
+ * either version 2.1 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ *)
+
+
+(* llvm_of_ocaml: compiles an OCaml bytecode executable to native code
+   through LLVM *)
+
+open! Stdlib
+open Llvm_of_ocaml_compiler
+
+let times = Debug.find "times"
+
+let usage = "Usage: llvm_of_ocaml [options] program.bc -o program[.ll]"
+
+let pure_primitives =
+  [ "%int_add"
+  ; "%int_sub"
+  ; "%int_mul"
+  ; "%int_neg"
+  ; "%int_and"
+  ; "%int_or"
+  ; "%int_xor"
+  ; "%int_lsl"
+  ; "%int_lsr"
+  ; "%int_asr"
+  ; "%direct_obj_tag"
+  ; "caml_int_compare"
+  ; "caml_bswap16"
+  ; "caml_string_compare"
+  ; "caml_string_equal"
+  ; "caml_string_notequal"
+  ; "caml_string_lessthan"
+  ; "caml_string_lessequal"
+  ; "caml_string_greaterthan"
+  ; "caml_string_greaterequal"
+  ; "caml_ml_string_length"
+  ; "caml_ml_bytes_length"
+  ; "caml_string_unsafe_get"
+  ; "caml_string_concat"
+  ; "caml_bytes_of_string"
+  ; "caml_string_of_bytes"
+  ; "caml_obj_tag"
+  ; "caml_hash"
+  ; "caml_lazy_make_forward"
+  ; "caml_sys_const_backend_type"
+  ; "caml_sys_const_big_endian"
+  ; "caml_sys_const_int_size"
+  ; "caml_sys_const_max_wosize"
+  ; "caml_sys_const_ostype_cygwin"
+  ; "caml_sys_const_ostype_unix"
+  ; "caml_sys_const_ostype_win32"
+  ; "caml_sys_const_word_size"
+  ; "caml_sys_const_naked_pointers_checked"
+  ; "caml_sys_const_runtime5"
+  ]
+  @ List.map
+      ~f:(fun f -> "caml_" ^ f ^ "_float")
+      [ "add"
+      ; "sub"
+      ; "mul"
+      ; "div"
+      ; "neg"
+      ; "abs"
+      ; "sqrt"
+      ; "cbrt"
+      ; "exp"
+      ; "exp2"
+      ; "expm1"
+      ; "log"
+      ; "log10"
+      ; "log1p"
+      ; "log2"
+      ; "sin"
+      ; "cos"
+      ; "tan"
+      ; "asin"
+      ; "acos"
+      ; "atan"
+      ; "atan2"
+      ; "sinh"
+      ; "cosh"
+      ; "tanh"
+      ; "asinh"
+      ; "acosh"
+      ; "atanh"
+      ; "erf"
+      ; "erfc"
+      ; "floor"
+      ; "ceil"
+      ; "trunc"
+      ; "round"
+      ; "fmod"
+      ; "power"
+      ; "hypot"
+      ; "copysign"
+      ; "ldexp"
+      ; "frexp"
+      ; "modf"
+      ; "nextafter"
+      ; "fma"
+      ; "signbit"
+      ; "classify"
+      ; "eq"
+      ; "neq"
+      ; "lt"
+      ; "le"
+      ; "gt"
+      ; "ge"
+      ]
+  @ [ "caml_float_of_int"; "caml_int_of_float"; "caml_float_compare" ]
+  @ List.concat_map
+      ~f:(fun t ->
+        List.map
+          ~f:(fun f -> Printf.sprintf "caml_%s_%s" t f)
+          [ "add"
+          ; "sub"
+          ; "mul"
+          ; "neg"
+          ; "and"
+          ; "or"
+          ; "xor"
+          ; "shift_left"
+          ; "shift_right"
+          ; "shift_right_unsigned"
+          ; "of_int"
+          ; "to_int"
+          ; "of_float"
+          ; "to_float"
+          ; "of_int32"
+          ; "to_int32"
+          ; "of_nativeint"
+          ; "to_nativeint"
+          ; "bits_of_float"
+          ; "float_of_bits"
+          ; "compare"
+          ; "bswap"
+          ])
+      [ "int64"; "int32"; "nativeint" ]
+
+(* Primitives without side effects reading mutable data *)
+let mutable_primitives =
+  [ "caml_bytes_unsafe_get"; "caml_array_unsafe_get"; "caml_floatarray_unsafe_get" ]
+
+let register_primitives () =
+  List.iter ~f:(fun name -> Primitive.register name `Pure None None) pure_primitives;
+  List.iter ~f:(fun name -> Primitive.register name `Mutable None None) mutable_primitives
+
+
+(* The sections of a bytecode executable *)
+let read_sections ic =
+  let len = in_channel_length ic in
+  seek_in ic (len - 16);
+  let num = input_binary_int ic in
+  let toc = len - 16 - (num * 8) in
+  seek_in ic toc;
+  let descrs =
+    List.init ~len:num ~f:(fun _ ->
+        let name = really_input_string ic 4 in
+        let size = input_binary_int ic in
+        name, size)
+  in
+  let pos = ref toc in
+  let l =
+    List.rev_map (List.rev descrs) ~f:(fun (name, size) ->
+        pos := !pos - size;
+        name, !pos, size)
+  in
+  List.map l ~f:(fun (name, pos, size) ->
+      seek_in ic pos;
+      name, really_input_string ic size)
+
+let section name sections =
+  List.find_map sections ~f:(fun (n, s) -> if String.equal n name then Some s else None)
+
+let split_nul s = List.filter (String.split_on_char ~sep:'\000' s) ~f:(fun s -> not (String.equal s ""))
+
+let run cmd =
+  if Option.is_some (Sys.getenv_opt "LLVM_OF_OCAML_VERBOSE") then prerr_endline cmd;
+  match Sys.command cmd with
+  | 0 -> ()
+  | n -> failwith (Printf.sprintf "llvm_of_ocaml: command failed (%d): %s" n cmd)
+
+let quote = Filename.quote
+
+(* The static libraries of the C stubs of the shared libraries the
+   bytecode executable loads (dllNAME.so -> libNAME.a) *)
+let stub_libraries ~ocaml_lib sections =
+  let dirs =
+    (match section "DLPT" sections with
+    | Some s -> split_nul s
+    | None -> [])
+    @ [ ocaml_lib; Filename.concat ocaml_lib "stublibs" ]
+  in
+  let dirs = dirs @ List.map dirs ~f:Filename.dirname in
+  match section "DLLS" sections with
+  | None -> []
+  | Some s ->
+      List.map (split_nul s) ~f:(fun dll ->
+          let base = Filename.remove_extension dll in
+          let strip p s =
+            let n = String.length p in
+            if String.length s > n && String.equal (String.sub s ~pos:0 ~len:n) p
+            then String.sub s ~pos:n ~len:(String.length s - n)
+            else s
+          in
+          let base = strip "-l" (strip "-" base) in
+          let base =
+            if String.length base > 3 && String.equal (String.sub base ~pos:0 ~len:3) "dll"
+            then String.sub base ~pos:3 ~len:(String.length base - 3)
+            else base
+          in
+          let lib = "lib" ^ base ^ ".a" in
+          match
+            List.find_opt dirs ~f:(fun d -> Sys.file_exists (Filename.concat d lib))
+          with
+          | Some d -> Filename.concat d lib
+          | None ->
+              failwith
+                (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
+
+let compile ~input_file ~profile =
+  let ic = open_in_bin input_file in
+  let sections = read_sections ic in
+  seek_in ic 0;
+  let debug = Parse_bytecode.has_debug_section ic in
+  seek_in ic 0;
+  ignore (Parse_bytecode.from_channel ic);
+  seek_in ic 0;
+  let one =
+    Parse_bytecode.from_exe
+      ~includes:[]
+      ~include_cmis:false
+      ~link_info:false
+      ~linkall:false
+      ~debug
+      ic
+  in
+  close_in ic;
+  Config.set_effects_backend `Disabled;
+  let optimized, global_flow_data =
+    Driver.optimize_for_wasm ~profile ~shapes:false one.code
+  in
+  let t = Timer.make () in
+  let p, closures = C_of_ocaml_compiler.Closure_conversion.f optimized.program in
+  let ll =
+    Ll_generate.f
+      p
+      ~global_flow_data
+      ~deadcode_sentinel:optimized.deadcode_sentinel
+      closures
+  in
+  if times () then Format.eprintf "  code generation: %a@." Timer.print t;
+  ll, sections
+
+let read_file name =
+  let ic = open_in_bin name in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  s
+
+(* The tail calls left after the optimizations need no statepoint: their
+   frame is gone. They are marked once the inlining is done, which turns the
+   tail calls of the functions inlined into plain calls *)
+let mark_tail_calls ll =
+  let b = Buffer.create (String.length ll + 65536) in
+  List.iter (String.split_on_char ~sep:'\n' ll) ~f:(fun l ->
+      (match Str.search_forward (Str.regexp_string " musttail call ") l 0 with
+      | exception Not_found -> Buffer.add_string b l
+      | _ ->
+          (* Before the metadata, if any *)
+          let i =
+            match Str.search_forward (Str.regexp ")[^)]*, ![a-z]") l 0 with
+            | exception Not_found -> String.length l
+            | i -> String.index_from l i ',' 
+          in
+          Buffer.add_string b (String.sub l ~pos:0 ~len:i);
+          Buffer.add_string b " \"gc-leaf-function\"";
+          Buffer.add_string b (String.sub l ~pos:i ~len:(String.length l - i)));
+      Buffer.add_char b '\n');
+  Buffer.contents b
+
+let write_file name s =
+  let oc = open_out_bin name in
+  output_string oc s;
+  close_out oc
+
+let () =
+  let input_file = ref None in
+  let output_file = ref None in
+  let profile = ref Profile.O1 in
+  let cc = ref "clang" in
+  let opt = ref "opt" in
+  let llc = ref "llc" in
+  let level = ref 3 in
+  let cclibs = ref [] in
+  let ccopts = ref [] in
+  let keep = ref None in
+  let runtime_object = ref None in
+  let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
+  let spec =
+    [ ( "-o"
+      , Arg.String (fun s -> output_file := Some s)
+      , "FILE The executable, or the LLVM IR if FILE ends with .ll" )
+    ; ( "--opt"
+      , Arg.Int
+          (fun n ->
+            match Profile.of_int n with
+            | Some p -> profile := p
+            | None -> raise (Arg.Bad "--opt: expected 1, 2 or 3"))
+      , "N Optimization profile of the intermediate code (1, 2 or 3)" )
+    ; "-O", Arg.Set_int level, "N Optimization level of LLVM (default 3)"
+    ; "--cc", Arg.Set_string cc, "CC The C compiler and linker (default clang)"
+    ; "--opt-tool", Arg.Set_string opt, "OPT The LLVM optimizer (default opt)"
+    ; "--llc", Arg.Set_string llc, "LLC The LLVM compiler (default llc)"
+    ; "-cclib", Arg.String (fun s -> cclibs := s :: !cclibs), "OPT Pass OPT to the linker"
+    ; "-ccopt", Arg.String (fun s -> ccopts := s :: !ccopts), "OPT Pass OPT to the C compiler"
+    ; ( "--runtime-object"
+      , Arg.String (fun s -> runtime_object := Some s)
+      , "FILE The runtime support, already compiled (from camll_runtime.c)" )
+    ; ( "--runtime-files"
+      , Arg.String
+          (fun d ->
+            List.iter Runtime_files.files ~f:(fun (name, contents) ->
+                write_file (Filename.concat d name) contents);
+            exit 0)
+      , "DIR Write the C runtime support to DIR and exit" )
+    ; "--keep", Arg.String (fun s -> keep := Some s), "DIR Keep the intermediate files in DIR"
+    ; "--debug", Arg.String Debug.enable, "NAME Enable the debug output NAME"
+    ; "--enable", Arg.String (flag Config.Flag.enable), "OPT Enable the option OPT"
+    ; "--disable", Arg.String (flag Config.Flag.disable), "OPT Disable the option OPT"
+    ]
+  in
+  Arg.parse spec (fun s -> input_file := Some s) usage;
+  match !input_file, !output_file with
+  | Some input_file, Some output -> (
+      Config.set_target `C;
+      Targetint.set_num_bits 63;
+      (* A hack for the engines of WebAssembly *)
+      Config.Flag.disable "loop-reentry";
+      register_primitives ();
+      try
+        let ll, sections = compile ~input_file ~profile:!profile in
+        if Filename.check_suffix output ".ll"
+        then write_file output ll
+        else
+          let dir =
+            match !keep with
+            | Some d ->
+                (try Sys.mkdir d 0o755 with Sys_error _ -> ());
+                d
+            | None ->
+                let d = Filename.temp_file "llvm_of_ocaml" "" in
+                Sys.remove d;
+                Sys.mkdir d 0o700;
+                d
+          in
+          let file f = Filename.concat dir f in
+          write_file (file "program.ll") ll;
+          List.iter Runtime_files.files ~f:(fun (name, contents) ->
+              write_file (file name) contents);
+          let ocaml_lib =
+            let ic = Unix.open_process_in "ocamlfind ocamlc -where" in
+            let l = input_line ic in
+            ignore (Unix.close_process_in ic);
+            l
+          in
+          let t = Timer.make () in
+          run
+            (Printf.sprintf
+               "%s -passes='default<O%d>' -S %s -o %s"
+               !opt
+               !level
+               (quote (file "program.ll"))
+               (quote (file "program.opt.ll")));
+          write_file (file "program.tail.ll") (mark_tail_calls (read_file (file "program.opt.ll")));
+          run
+            (Printf.sprintf
+               "%s -passes=rewrite-statepoints-for-gc %s -o %s"
+               !opt
+               (quote (file "program.tail.ll"))
+               (quote (file "program.bc")));
+          if times () then Format.eprintf "  opt: %a@." Timer.print t;
+          let t = Timer.make () in
+          run
+            (Printf.sprintf
+               "%s -O%d -relocation-model=static -filetype=obj %s -o %s"
+               !llc
+               !level
+               (quote (file "program.bc"))
+               (quote (file "program.o")));
+          if times () then Format.eprintf "  llc: %a@." Timer.print t;
+          let runtime =
+            match !runtime_object with
+            | Some f -> f
+            | None ->
+                run
+                  (Printf.sprintf
+                     "%s -O2 -fno-strict-aliasing -fwrapv -I%s %s -c %s -o %s"
+                     !cc
+                     (quote ocaml_lib)
+                     (String.concat ~sep:" " (List.rev !ccopts))
+                     (quote (file "camll_runtime.c"))
+                     (quote (file "camll_runtime.o")));
+                file "camll_runtime.o"
+          in
+          let libs = stub_libraries ~ocaml_lib sections in
+          run
+            (Printf.sprintf
+               "%s -no-pie -o %s %s %s %s %s %s -lm -lpthread -ldl"
+               !cc
+               (quote output)
+               (quote (file "program.o"))
+               (quote runtime)
+               (String.concat ~sep:" " (List.map libs ~f:quote))
+               (String.concat ~sep:" " (List.rev !cclibs))
+               (quote (Filename.concat ocaml_lib "libcamlrun.a")));
+          if Option.is_none !keep
+          then (
+            Array.iter (Sys.readdir dir) ~f:(fun f -> Sys.remove (file f));
+            Sys.rmdir dir)
+      with Failure msg ->
+        prerr_endline msg;
+        exit 1)
+  | _ ->
+      Arg.usage spec usage;
+      exit 2
