@@ -676,7 +676,32 @@ let primitive ctx traps name (args : arg list) : repr * string =
           | "caml_get_global_data", 0 -> Val, ins b "load ptr addrspace(1), ptr @caml_global_data"
           | "caml_oo_cache_id", 0 -> Val, c_call ctx ~gc:false "camll_oo_cache_id" []
           | "caml_get_cached_method", 3 ->
-              Val, c_call ctx ~gc:false "camll_get_cached_method" (vals [ arg Val 0; arg Val 1; arg Val 2 ])
+              (* The cache (a word, whose address tagged is [cache_id]) holds
+                 the offset of the method in the table of the object, tried
+                 first *)
+              let obj = arg Val 0 and tg = arg Val 1 and cache = arg Tag 2 in
+              let meths = load_field b obj 0 in
+              let cp = ins b "inttoptr i64 %s to ptr" (ins b "sub i64 %s, 1" cache) in
+              let ofs =
+                ins
+                  b
+                  "and i64 %s, %s"
+                  (ins b "load atomic i64, ptr %s monotonic, align 8" cp)
+                  (ins b "load i64, ptr addrspace(1) %s" (field_addr b meths 1))
+              in
+              let at i = ins b "getelementptr i8, ptr addrspace(1) %s, i64 %s" (field_addr b meths i) ofs in
+              let t = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (at 3) in
+              let hit = fresh_label b "M" and miss = fresh_label b "M" and join = fresh_label b "M" in
+              emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp eq ptr addrspace(1) %s, %s" t tg) hit miss likely;
+              switch_to b hit;
+              let m1 = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (at 2) in
+              emitf b "br label %%%s" join;
+              switch_to b miss;
+              let m2 = c_call ctx ~gc:false "camll_get_cached_method" (vals [ obj; tg; arg Val 2 ]) in
+              let ml = current_label b in
+              emitf b "br label %%%s" join;
+              switch_to b join;
+              Val, ins b "phi ptr addrspace(1) [ %s, %%%s ], [ %s, %%%s ]" m1 hit m2 ml
           | ("%with_stack" | "%with_stack_bind"), _ ->
               failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name)
           | "caml_alloc_dummy_function", 2 -> Val, ccall ctx traps "camll_alloc_dummy_function" [ arg Val 0; arg Val 1 ]
