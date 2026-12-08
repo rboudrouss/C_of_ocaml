@@ -1390,6 +1390,17 @@ static struct camll_fiber *camll_new_fiber(void)
   return f;
 }
 
+value camll_alloc_stack(value hval, value hexn, value heff)
+{
+  struct camll_fiber *f = camll_new_fiber();
+  if (f == NULL)
+    return camll_ccall0((camll_prim0)caml_raise_out_of_memory);
+  f->hval = hval;
+  f->hexn = hexn;
+  f->heff = heff;
+  return Val_ptr(f);
+}
+
 CAMLprim value caml_alloc_stack(value hval, value hexn, value heff)
 {
   struct camll_fiber *f = camll_new_fiber();

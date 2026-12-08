@@ -704,6 +704,8 @@ let primitive ctx traps name (args : arg list) : repr * string =
               Val, ins b "phi ptr addrspace(1) [ %s, %%%s ], [ %s, %%%s ]" m1 hit m2 ml
           | ("%with_stack" | "%with_stack_bind"), _ ->
               failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name)
+          | "caml_alloc_stack", 3 ->
+              Val, checked ctx traps ~gc:false "camll_alloc_stack" [ arg Val 0; arg Val 1; arg Val 2 ]
           | "caml_alloc_dummy_function", 2 -> Val, ccall ctx traps "camll_alloc_dummy_function" [ arg Val 0; arg Val 1 ]
           | "caml_ml_gc_ramp_up", 1 -> Val, ccall ctx traps "camll_ml_gc_ramp_up" [ arg Val 0 ]
           | "caml_domain_spawn", 2 -> Val, ccall ctx traps "camll_domain_spawn" [ arg Val 0; arg Val 1 ]

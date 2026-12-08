@@ -192,6 +192,7 @@ declare ptr addrspace(1) @camll_ccall5(ptr, ptr addrspace(1), ptr addrspace(1), 
 declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
 declare ptr addrspace(1) @camll_raise_zero_divide()
 declare ptr addrspace(1) @camll_raise_bound_error()
+declare ptr addrspace(1) @camll_alloc_stack(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare tailcc ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare tailcc ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
 declare tailcc ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
