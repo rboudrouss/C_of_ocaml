@@ -117,6 +117,35 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
       p
   in
   let types = typing ~unboxed_returns:(fun _ -> false) in
+  let allocated = BitSet.create () in
+  Addr.Map.iter
+    (fun _ (b : Code.block) ->
+      List.iter b.body ~f:(function
+        | Let (x, (Block _ | Closure _)) -> BitSet.set allocated (Var.idx x)
+        | _ -> ()))
+    p.blocks;
+  let tested = BitSet.create () in
+  let edge (pc, args) =
+    let b = Addr.Map.find pc p.blocks in
+    match b.branch with
+    | Cond (x, _, _) ->
+        List.iter2 b.params args ~f:(fun y a ->
+            if Var.equal x y && BitSet.mem allocated (Var.idx a) then BitSet.set tested pc)
+    | _ -> ()
+  in
+  Addr.Map.iter
+    (fun _ (b : Code.block) ->
+      match b.branch with
+      | Branch c | Poptrap c -> edge c
+      | Cond (_, c1, c2) ->
+          edge c1;
+          edge c2
+      | Switch (_, conts) -> Array.iter conts ~f:edge
+      | Pushtrap (c1, _, c2) ->
+          edge c1;
+          edge c2
+      | Return _ | Raise _ | Stop -> ())
+    p.blocks;
   let prog =
     { out
     ; funs = Buffer.create 1_000_000
@@ -125,6 +154,8 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
     ; global_flow_info
     ; closures
     ; blocks = p.blocks
+    ; allocated
+    ; tested
     ; globals
     ; statics = Var.Hashtbl.create 1024
     ; fun_names = Var.Hashtbl.create 1024

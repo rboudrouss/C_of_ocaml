@@ -147,6 +147,21 @@ let define ctx x r v =
 
 let local_name x = Printf.sprintf "%%v%d" (Var.idx x)
 
+(* The parameter of the block [pc] its branch tests, if some edges give it
+   a block allocated: the test is made on each edge, where it is known on
+   those *)
+let tested_param ctx pc =
+  let block = Addr.Map.find pc ctx.p.blocks in
+  match block.branch with
+  | Cond (x, _, _) when BitSet.mem ctx.p.tested pc && not (Var.Hashtbl.mem ctx.assigned x)
+    -> (
+      match var_repr ctx x with
+      | Val | Tag -> Some x
+      | Dbl | I64 | I32 | Nat -> None)
+  | _ -> None
+
+let test_name x = Printf.sprintf "%%c%d" (Var.idx x)
+
 (* The LLVM block to branch to for the continuation [(pc, args)]: an edge
    block passing the arguments to the phi nodes of the block, if it has
    parameters *)
@@ -163,9 +178,28 @@ let edge ctx (pc, args) =
           let r = var_repr ctx p in
           p, r, as_repr ctx r a)
     in
+    let test =
+      Option.map (tested_param ctx pc) ~f:(fun x ->
+          ( x
+          , List.find_map (List.combine values args) ~f:(fun ((p, r, v), a) ->
+                if not (Var.equal p x)
+                then None
+                else if BitSet.mem ctx.p.allocated (Var.idx a)
+                then Some "true"
+                else
+                  Some
+                    (i1_of_bool
+                       ctx.b
+                       (match r with
+                       | Tag -> v
+                       | _ -> convert ctx ~from:r ~into:Tag v)))
+            |> Option.get ))
+    in
     let pred = current_label ctx.b in
     List.iter values ~f:(fun (p, r, v) ->
         add_incoming (phi ctx (block_label pc) ~result:(local_name p) ~ty:(lltype r)) v pred);
+    Option.iter test ~f:(fun (x, c) ->
+        add_incoming (phi ctx (block_label pc) ~result:(test_name x) ~ty:"i1") c pred);
     emitf ctx.b "br label %%%s" (block_label pc);
     switch_to ctx.b saved;
     e)

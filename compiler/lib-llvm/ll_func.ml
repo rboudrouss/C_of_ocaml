@@ -340,7 +340,11 @@ let translate_last ctx pc traps last =
   | Stop -> return_value ctx Val val_unit
   | Branch cont | Poptrap cont -> branch ctx cont
   | Cond (x, c1, c2) ->
-      let c = i1_of_bool ctx.b (as_int ctx x) in
+      let c =
+        match tested_param ctx pc with
+        | Some _ -> test_name x
+        | None -> i1_of_bool ctx.b (as_int ctx x)
+      in
       let l1 = edge ctx c1 in
       let l2 = edge ctx c2 in
       emitf ctx.b "br i1 %s, label %%%s, label %%%s" c l1 l2

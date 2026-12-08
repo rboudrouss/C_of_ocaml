@@ -32,6 +32,10 @@ type prog =
   ; global_flow_info : Global_flow.info
   ; closures : Closure_conversion.closure Var.Map.t
   ; blocks : Code.block Addr.Map.t
+  ; allocated : BitSet.t  (** The variables bound to a block or a closure allocated *)
+  ; tested : BitSet.t
+        (** The blocks testing a parameter which some edges give a block or a
+            closure allocated *)
   ; globals : string Var.Hashtbl.t  (** The toplevel values in globals *)
   ; statics : string Var.Hashtbl.t
         (** The constants and closed closures: an LLVM constant of type [vt] *)
