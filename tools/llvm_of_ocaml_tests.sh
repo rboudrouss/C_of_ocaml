@@ -12,7 +12,10 @@
 #                  .expected files
 #   JOBS           parallel jobs (default: the number of processors)
 #   RUNTIME_CFLAGS options of clang for the runtime (default: -DCAMLL_PORTABLE
-#                  -fPIC with --portable in LLOO_FLAGS)
+#                  -fPIC with --portable or --target in LLOO_FLAGS)
+#   TARGET_LIB     the library of OCaml for the target (see --target-lib)
+#   RUN            a command running the programs (an emulator)
+#   TIMEOUT        the time limit of a program, in seconds (default 60)
 #   WORKDIR        where to build the tests (default: a temporary directory)
 #
 # opt, llc, clang and ocamlfind must be in PATH.
@@ -24,12 +27,14 @@ LLVM_OF_OCAML=${LLVM_OF_OCAML:-$ROOT/_build/default/compiler/bin-llvm_of_ocaml/l
 JOBS=${JOBS:-$(nproc)}
 LLOO_FLAGS=${LLOO_FLAGS:-}
 OCAMLC_FLAGS=${OCAMLC_FLAGS:--g}
-LIBDIR=$(ocamlfind ocamlc -where)
+LIBDIR=${TARGET_LIB:-$(ocamlfind ocamlc -where)}
 case " $LLOO_FLAGS " in
-  *" --portable "*) RUNTIME_CFLAGS=${RUNTIME_CFLAGS:--DCAMLL_PORTABLE -fPIC} ;;
+  *" --portable "* | *" --target "*) RUNTIME_CFLAGS=${RUNTIME_CFLAGS:--DCAMLL_PORTABLE -fPIC} ;;
 esac
 RUNTIME_CFLAGS=${RUNTIME_CFLAGS:-}
-export LLVM_OF_OCAML LLOO_FLAGS OCAMLC_FLAGS
+RUN=${RUN:-}
+TIMEOUT=${TIMEOUT:-60}
+export LLVM_OF_OCAML LLOO_FLAGS OCAMLC_FLAGS RUN TIMEOUT
 
 run_test() {
   local ml=$1
@@ -69,7 +74,7 @@ run_test() {
   timeout 600 "$LLVM_OF_OCAML" $LLOO_FLAGS --runtime-object "$WORKDIR/camll_runtime.o" \
     "$name.bc" -o "$name.exe" > lloo.log 2>&1 \
     || { res FAIL "llvm_of_ocaml: $(grep -v '^ ' lloo.log | head -c 200 | tr '\n' ' ')"; return; }
-  timeout 60 "./$name.exe" > out.txt 2>&1
+  timeout "$TIMEOUT" $RUN "./$name.exe" > out.txt 2>&1
   rc=$?
   if [ -f "$exp" ]; then
     if diff -q <(sed -e '$a\' out.txt) <(sed -e '$a\' "$exp") > /dev/null; then

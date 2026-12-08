@@ -231,10 +231,11 @@ let run_parallel cmds =
    bytecode executable loads (dllNAME.so -> libNAME.a) *)
 let stub_libraries ~ocaml_lib sections =
   let dirs =
-    (match section "DLPT" sections with
+    [ ocaml_lib; Filename.concat ocaml_lib "stublibs" ]
+    @
+    match section "DLPT" sections with
     | Some s -> split_nul s
-    | None -> [])
-    @ [ ocaml_lib; Filename.concat ocaml_lib "stublibs" ]
+    | None -> []
   in
   (* The directories of the packages of the switch *)
   let site = Filename.dirname ocaml_lib in
@@ -375,9 +376,10 @@ let command_output cmd =
   l
 
 (* The data layout of the target of the C compiler *)
-let clang_datalayout cc =
+let clang_datalayout cc target_flags =
   let ic =
-    Unix.open_process_in (Printf.sprintf "%s -x c -S -emit-llvm -o - /dev/null 2>/dev/null" cc)
+    Unix.open_process_in
+      (Printf.sprintf "%s %s -x c -S -emit-llvm -o - /dev/null 2>/dev/null" cc target_flags)
   in
   let rec find () =
     match input_line ic with
@@ -391,6 +393,25 @@ let clang_datalayout cc =
   let d = find () in
   ignore (Unix.close_process_in ic);
   d
+
+(* A variable of the Makefile.config of OCaml in [dir] *)
+let makefile_config dir name =
+  match open_in_text (Filename.concat dir "Makefile.config") with
+  | exception Sys_error _ -> None
+  | ic ->
+      let prefix = name ^ "=" in
+      let rec find () =
+        match input_line ic with
+        | exception End_of_file -> None
+        | l ->
+            if String.length l >= String.length prefix
+               && String.equal (String.sub l ~pos:0 ~len:(String.length prefix)) prefix
+            then Some (String.sub l ~pos:(String.length prefix) ~len:(String.length l - String.length prefix))
+            else find ()
+      in
+      let r = find () in
+      close_in ic;
+      r
 
 (* llvm-objcopy knows all the targets of LLVM *)
 let objcopy =
@@ -415,6 +436,9 @@ let () =
   let ccopts = ref [] in
   let keep = ref None in
   let runtime_object = ref None in
+  let target = ref None in
+  let sysroot = ref None in
+  let target_lib = ref None in
   let trivial_size_set = ref false in
   let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
   let spec =
@@ -450,6 +474,14 @@ let () =
       , Arg.Set Ll_target.portable
       , " No assumption on the architecture: the frames are found with the unwind tables, \
          the fibers switched with ucontext" )
+    ; ( "--target"
+      , Arg.String (fun s -> target := Some s)
+      , "TRIPLE Compile for TRIPLE (implies --portable, unless x86_64)" )
+    ; "--sysroot", Arg.String (fun s -> sysroot := Some s), "DIR The system root of the target"
+    ; ( "--target-lib"
+      , Arg.String (fun s -> target_lib := Some s)
+      , "DIR The library of OCaml compiled for the target (caml/, libcamlrun.a, \
+         Makefile.config)" )
     ; ( "--set"
       , Arg.String
           (fun s ->
@@ -477,9 +509,23 @@ let () =
          anyway, after the optimizations of the intermediate code *)
       if not !trivial_size_set then Config.Param.set "trivial-function-size" "8";
       register_primitives ();
-      let triple = command_output (!cc ^ " -dumpmachine") in
+      let triple =
+        match !target with
+        | Some t -> t
+        | None -> command_output (!cc ^ " -dumpmachine")
+      in
       let arch p = Str.string_match (Str.regexp p) triple 0 in
       if not (arch "x86_64") then Ll_target.portable := true;
+      let target_flags =
+        String.concat
+          ~sep:" "
+          (List.filter_map
+             ~f:Fun.id
+             [ Option.map !target ~f:(fun t -> "--target=" ^ quote t)
+             ; Option.map !sysroot ~f:(fun d -> "--sysroot=" ^ quote d)
+             ])
+      in
+      Ll_target.triple := !target;
       (Ll_target.tls :=
          let linux = Str.string_match (Str.regexp ".*linux") triple 0 in
          if (not !Ll_target.portable) || ((arch "x86_64" || arch "i[3-6]86") && linux)
@@ -487,7 +533,8 @@ let () =
          else if arch "aarch64" && linux
          then Aarch64_thread_pointer
          else Call);
-      if !Ll_target.portable then Ll_target.datalayout := clang_datalayout !cc;
+      if Option.is_some !target || !Ll_target.portable
+      then Ll_target.datalayout := clang_datalayout !cc target_flags;
       try
         let ll, sections = compile ~input_file ~profile:!profile in
         if Filename.check_suffix output ".ll"
@@ -508,10 +555,13 @@ let () =
           write_file (file "program.ll") ll;
           List.iter Runtime_files.files ~f:(fun (name, contents) ->
               write_file (file name) contents);
-          let config = ocaml_config () in
-          let ocaml_lib = Option.get (section "standard_library" config) in
-          let c_libraries =
-            Option.value ~default:"-lm -lpthread" (section "bytecomp_c_libraries" config)
+          let ocaml_lib, c_libraries =
+            match !target_lib with
+            | Some d -> d, Option.value ~default:"-lm -lpthread" (makefile_config d "BYTECCLIBS")
+            | None ->
+                let config = ocaml_config () in
+                ( Option.get (section "standard_library" config)
+                , Option.value ~default:"-lm -lpthread" (section "bytecomp_c_libraries" config) )
           in
           let portable = !Ll_target.portable in
           let t = Timer.make () in
@@ -556,9 +606,15 @@ let () =
                     %s"
                    !llc
                    !level
-                   ((* The unwind tables of LLVM are wrong where the prologue
-                       is not at the start *)
-                    if arch "aarch64\\|arm64" then "-enable-shrink-wrap=false" else "")
+                   (String.concat
+                      ~sep:" "
+                      ((match !target with
+                       | Some t -> [ "-mtriple=" ^ quote t ]
+                       | None -> [])
+                      @
+                      (* The unwind tables of LLVM are wrong where the
+                         prologue is not at the start *)
+                      if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else []))
                    (if portable then "pic" else "static")
                    (quote f)
                    (quote o)
@@ -572,8 +628,9 @@ let () =
             | None ->
                 run
                   (Printf.sprintf
-                     "%s -O2 -fno-strict-aliasing -fwrapv %s -I%s %s -c %s -o %s"
+                     "%s %s -O2 -fno-strict-aliasing -fwrapv %s -I%s %s -c %s -o %s"
                      !cc
+                     target_flags
                      (if portable then "-DCAMLL_PORTABLE -fPIC" else "")
                      (quote ocaml_lib)
                      (String.concat ~sep:" " (List.rev !ccopts))
@@ -584,8 +641,9 @@ let () =
           let libs = stub_libraries ~ocaml_lib sections in
           run
             (Printf.sprintf
-               "%s %s -o %s %s %s %s %s %s %s -ldl"
+               "%s %s %s -o %s %s %s %s %s %s %s -ldl"
                !cc
+               target_flags
                (if portable
                 then
                   "-Wl,--wrap=caml_thread_yield,--wrap=caml_thread_initialize"
