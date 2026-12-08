@@ -37,7 +37,7 @@ let likely = "!prof !1"
    where the frames of the generated code start (see the runtime) *)
 let record_sp ctx =
   let sp = ins ctx.b "call ptr @llvm.stacksave.p0()" in
-  emitf ctx.b "store ptr %s, ptr %s" sp (ins ctx.b "load ptr, ptr @camll_running")
+  emitf ctx.b "store ptr %s, ptr %s" sp (ins ctx.b "load ptr, ptr %s" (tls ctx.b "camll_running"))
 
 let unbound x = failwith (Format.asprintf "llvm_of_ocaml: unbound variable %a" Var.print x)
 

@@ -220,8 +220,11 @@ let max_reg_args = 5
 
 let max_extra_args = 256
 
+(* The address of the thread-local variable [name] of the runtime *)
+let tls b name = ins b "call ptr @camll_tls.%s()" name
+
 let extra_arg_addr b i =
-  ins b "getelementptr inbounds [%d x i64], ptr @camll_args, i64 0, i64 %d" max_extra_args i
+  ins b "getelementptr inbounds [%d x i64], ptr %s, i64 0, i64 %d" max_extra_args (tls b "camll_args") i
 
 (* The arguments of a call, [(type, value)] pairs, then the closure: the
    extra arguments are stored, the others returned as the text of the

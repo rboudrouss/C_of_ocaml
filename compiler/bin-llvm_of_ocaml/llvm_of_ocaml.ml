@@ -367,6 +367,35 @@ let mark_tail_calls ll =
       Buffer.add_char b '\n');
   Buffer.contents b
 
+(* The first line of the output of a command *)
+let command_output cmd =
+  let ic = Unix.open_process_in cmd in
+  let l = try input_line ic with End_of_file -> "" in
+  ignore (Unix.close_process_in ic);
+  l
+
+(* The data layout of the target of the C compiler *)
+let clang_datalayout cc =
+  let ic =
+    Unix.open_process_in (Printf.sprintf "%s -x c -S -emit-llvm -o - /dev/null 2>/dev/null" cc)
+  in
+  let rec find () =
+    match input_line ic with
+    | exception End_of_file -> failwith "llvm_of_ocaml: cannot find the data layout of the target"
+    | l -> (
+        match String.index_opt l '"' with
+        | Some i when String.length l > 17 && String.equal (String.sub l ~pos:0 ~len:17) "target datalayout"
+          -> String.sub l ~pos:(i + 1) ~len:(String.rindex l '"' - i - 1)
+        | _ -> find ())
+  in
+  let d = find () in
+  ignore (Unix.close_process_in ic);
+  d
+
+(* llvm-objcopy knows all the targets of LLVM *)
+let objcopy =
+  if Sys.command "command -v llvm-objcopy > /dev/null 2>&1" = 0 then "llvm-objcopy" else "objcopy"
+
 let write_file name s =
   let oc = open_out_bin name in
   output_string oc s;
@@ -417,6 +446,10 @@ let () =
             exit 0)
       , "DIR Write the C runtime support to DIR and exit" )
     ; "--keep", Arg.String (fun s -> keep := Some s), "DIR Keep the intermediate files in DIR"
+    ; ( "--portable"
+      , Arg.Set Ll_target.portable
+      , " No assumption on the architecture: the frames are found with the unwind tables, \
+         the fibers switched with ucontext" )
     ; ( "--set"
       , Arg.String
           (fun s ->
@@ -444,6 +477,17 @@ let () =
          anyway, after the optimizations of the intermediate code *)
       if not !trivial_size_set then Config.Param.set "trivial-function-size" "8";
       register_primitives ();
+      let triple = command_output (!cc ^ " -dumpmachine") in
+      let arch p = Str.string_match (Str.regexp p) triple 0 in
+      if not (arch "x86_64") then Ll_target.portable := true;
+      (Ll_target.tls :=
+         let linux = Str.string_match (Str.regexp ".*linux") triple 0 in
+         if (not !Ll_target.portable) || ((arch "x86_64" || arch "i[3-6]86") && linux)
+         then Direct
+         else if arch "aarch64" && linux
+         then Aarch64_thread_pointer
+         else Call);
+      if !Ll_target.portable then Ll_target.datalayout := clang_datalayout !cc;
       try
         let ll, sections = compile ~input_file ~profile:!profile in
         if Filename.check_suffix output ".ll"
@@ -469,6 +513,7 @@ let () =
           let c_libraries =
             Option.value ~default:"-lm -lpthread" (section "bytecomp_c_libraries" config)
           in
+          let portable = !Ll_target.portable in
           let t = Timer.make () in
           run
             (Printf.sprintf
@@ -506,13 +551,19 @@ let () =
             (List.map2 parts objects ~f:(fun f o ->
                  (* The stack maps, in a section whose bounds the linker gives *)
                  Printf.sprintf
-                   "%s -O%d -relocation-model=static -filetype=obj %s -o %s && objcopy \
-                    --rename-section \
-                    .llvm_stackmaps=camll_stackmaps,alloc,load,readonly,data,contents %s"
+                   "%s -O%d %s -relocation-model=%s -filetype=obj %s -o %s && %s \
+                    --rename-section .llvm_stackmaps=camll_stackmaps,alloc,load,%sdata,contents \
+                    %s"
                    !llc
                    !level
+                   ((* The unwind tables of LLVM are wrong where the prologue
+                       is not at the start *)
+                    if arch "aarch64\\|arm64" then "-enable-shrink-wrap=false" else "")
+                   (if portable then "pic" else "static")
                    (quote f)
                    (quote o)
+                   objcopy
+                   (if portable then "" else "readonly,")
                    (quote o)));
           if times () then Format.eprintf "  llc: %a@." Timer.print t;
           let runtime =
@@ -521,8 +572,9 @@ let () =
             | None ->
                 run
                   (Printf.sprintf
-                     "%s -O2 -fno-strict-aliasing -fwrapv -I%s %s -c %s -o %s"
+                     "%s -O2 -fno-strict-aliasing -fwrapv %s -I%s %s -c %s -o %s"
                      !cc
+                     (if portable then "-DCAMLL_PORTABLE -fPIC" else "")
                      (quote ocaml_lib)
                      (String.concat ~sep:" " (List.rev !ccopts))
                      (quote (file "camll_runtime.c"))
@@ -532,8 +584,12 @@ let () =
           let libs = stub_libraries ~ocaml_lib sections in
           run
             (Printf.sprintf
-               "%s -no-pie -o %s %s %s %s %s %s %s -ldl"
+               "%s %s -o %s %s %s %s %s %s %s -ldl"
                !cc
+               (if portable
+                then
+                  "-Wl,--wrap=caml_thread_yield,--wrap=caml_thread_initialize"
+                else "-no-pie")
                (quote output)
                (String.concat ~sep:" " (List.map objects ~f:quote))
                (quote runtime)

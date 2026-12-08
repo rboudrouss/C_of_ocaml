@@ -54,6 +54,29 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <link.h>
+#ifdef CAMLL_PORTABLE
+#include <ucontext.h>
+#include <unwind.h>
+#endif
+
+#ifdef CAMLL_PORTABLE
+/* The stacks of the fibers are switched by [camll_swap] where it is
+   written, by [swapcontext] (much slower) elsewhere */
+#if defined(__x86_64__) || defined(__aarch64__)
+#define CAMLL_ASM_SWAP
+void camll_swap(char **save_sp, char *new_sp);
+typedef char *camll_context;
+#define CAMLL_SWITCH(from, to) camll_swap(&(from), (to))
+#else
+typedef ucontext_t camll_context;
+#define CAMLL_SWITCH(from, to) swapcontext(&(from), &(to))
+#endif
+#endif
+
+/* A fiber may be resumed by another thread: the code which runs after a
+   switch reaches the thread-local variables in functions called then, as
+   the compiler may keep their addresses across calls */
+#define CAMLL_NOINLINE __attribute__((noinline))
 #include <caml/version.h>
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
@@ -129,6 +152,9 @@ struct camll_link {
   char *sp;
   struct camll_link *prev;
   char *bottom; /* The frame of the C function calling generated code */
+#ifdef CAMLL_PORTABLE
+  uintptr_t pc; /* The return address of the frame at [sp] */
+#endif
 };
 
 struct camll_fiber {
@@ -152,6 +178,16 @@ struct camll_fiber {
   size_t stack_size;
   int64_t id;
   struct camll_fiber *next_free;
+#ifdef CAMLL_PORTABLE
+  camll_context context; /* While suspended */
+  uintptr_t last_pc;  /* The return address of the frame at [last_sp] */
+  /* While its thread is in a blocking section, the frames of the fiber, for
+     the thread which scans them then */
+  struct camll_frozen_frame *frozen;
+  int nfrozen, frozen_size, blocked;
+  uintptr_t frozen_pc; /* Or [last_sp] and this return address */
+  pthread_t thread; /* Running it */
+#endif
 };
 
 /* The fiber running on this thread */
@@ -179,6 +215,9 @@ static void camll_thread_start(void)
 {
   pthread_attr_t attr;
   camll_running = (struct camll_fiber *)Caml_state->current_stack;
+#ifdef CAMLL_PORTABLE
+  camll_running->thread = pthread_self();
+#endif
   if (pthread_getattr_np(pthread_self(), &attr) == 0) {
     void *addr;
     size_t size;
@@ -203,12 +242,21 @@ static inline void camll_thread_check(void)
    the offsets of the slots of the frame holding values, from the stack
    pointer at the call (version 3 of the format of LLVM). */
 
+/* The layout of the frames of a function, learned from the unwind tables
+   (portable runtime): the stack pointer of the caller, and the return
+   address, at these offsets from the stack pointer */
+struct camll_layout {
+  int32_t caller_sp, return_address;
+  int state; /* 0: not learned yet, 1: learned, -1: unknown */
+};
+
 struct camll_frame {
   uintptr_t ra;
   uint32_t stack_size;
   uint16_t nslots;   /* Slots holding values */
   uint16_t nderived; /* Pairs (base, derived pointer) */
   int32_t *ofs;      /* [nslots] offsets, then [nderived] pairs */
+  struct camll_layout *layout;
 };
 
 static struct camll_frame *camll_frames = NULL;
@@ -234,6 +282,14 @@ static inline struct camll_frame *camll_find_frame(uintptr_t ra)
 #define CAMLL_SP_DWARF 7
 #elif defined(__aarch64__)
 #define CAMLL_SP_DWARF 31
+#elif defined(__i386__)
+#define CAMLL_SP_DWARF 4
+#elif defined(__loongarch__)
+#define CAMLL_SP_DWARF 3
+#elif defined(__riscv)
+#define CAMLL_SP_DWARF 2
+#elif defined(__powerpc__)
+#define CAMLL_SP_DWARF 1
 #else
 #error "llvm_of_ocaml: unsupported architecture"
 #endif
@@ -268,6 +324,7 @@ static int32_t camll_location_offset(const struct camll_stackmap_location *l,
 }
 
 static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
+                            struct camll_layout *layout,
                             const struct camll_stackmap_location *locs, int n)
 {
   /* Locations: the calling convention, the flags, the number of
@@ -324,6 +381,7 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
   camll_frames[i].nslots = nslots;
   camll_frames[i].nderived = nderived;
   camll_frames[i].ofs = ofs;
+  camll_frames[i].layout = layout;
 }
 
 /* Parse a stack map section into the table, or count its records when
@@ -345,13 +403,18 @@ static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
     memcpy(&addr, fun + 24 * f, 8);
     memcpy(&stack_size, fun + 24 * f + 8, 8);
     memcpy(&nrecords, fun + 24 * f + 16, 8);
+    struct camll_layout *layout = NULL;
+    if (count == NULL) {
+      layout = calloc(1, sizeof(struct camll_layout));
+      if (layout == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
+    }
     for (uint64_t r = 0; r < nrecords; r++) {
       uint32_t offset;
       uint16_t nlocs, nlive;
       memcpy(&offset, rec + 8, 4);
       memcpy(&nlocs, rec + 14, 2);
       if (count == NULL)
-        camll_add_frame(addr + offset, stack_size,
+        camll_add_frame(addr + offset, stack_size, layout,
                         (const struct camll_stackmap_location *)(rec + 16),
                         nlocs);
       rec += 16 + 12 * nlocs;
@@ -403,12 +466,333 @@ static inline void camll_scan_slot(scanning_action action, void *fdata,
 /* The frames of a fiber, from the innermost one [sp] */
 static int camll_debug_stack = -1;
 
-static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
-                              struct camll_link *links)
+/* The values of the frame [f], whose stack pointer is [sp] */
+static void camll_scan_frame(scanning_action action, void *fdata, char *sp,
+                             struct camll_frame *f)
 {
   if (CAMLL_UNLIKELY(camll_debug_stack < 0))
     camll_debug_stack =
       getenv("CAMLL_DEBUG_STACK") != NULL ? atoi(getenv("CAMLL_DEBUG_STACK")) : 0;
+  if (CAMLL_UNLIKELY(camll_debug_stack))
+    for (int i = 0; i < f->nslots; i++) {
+      value v = *(value *)(sp + f->ofs[i]);
+      if (Is_block(v) && v != 0 && (v & 7) == 0 && Is_young(v)
+          && Wosize_val(v) > Max_young_wosize)
+        fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", v, sp,
+                f->ofs[i], (void *)f->ra);
+    }
+  if (CAMLL_UNLIKELY(f->nderived > 0)) {
+    intnat delta[f->nderived];
+    int32_t *d = f->ofs + f->nslots;
+    for (int i = 0; i < f->nderived; i++)
+      delta[i] = *(value *)(sp + d[2 * i + 1]) - *(value *)(sp + d[2 * i]);
+    for (int i = 0; i < f->nslots; i++)
+      camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
+    for (int i = 0; i < f->nderived; i++)
+      *(value *)(sp + d[2 * i + 1]) = *(value *)(sp + d[2 * i]) + delta[i];
+  } else
+    for (int i = 0; i < f->nslots; i++)
+      camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
+}
+
+#ifdef CAMLL_PORTABLE
+
+/* The frames of the stack running, found with the unwind tables: at a
+   call, the stack pointer of a frame is the canonical frame address of the
+   function called, which [_Unwind_GetCFA] gives */
+struct camll_unwind {
+  scanning_action action;
+  void *fdata;
+  struct camll_frame *prev; /* The previous frame, of generated code */
+  char *prev_sp;
+  uintptr_t prev_ip;
+};
+
+/* The layout of the frame [f] at [sp], called by the frame at [caller_sp]
+   to return to [pc] */
+static void camll_learn(struct camll_frame *f, char *sp, char *caller_sp,
+                        uintptr_t pc)
+{
+  struct camll_layout *l = f->layout;
+  if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 0) return;
+  if (caller_sp <= sp) {
+    __atomic_store_n(&l->state, -1, __ATOMIC_RELEASE);
+    return;
+  }
+  for (intptr_t o = caller_sp - sp - sizeof(void *); o >= 0;
+       o -= sizeof(void *))
+    if (*(uintptr_t *)(sp + o) == pc) {
+      l->caller_sp = caller_sp - sp;
+      l->return_address = o;
+      __atomic_store_n(&l->state, 1, __ATOMIC_RELEASE);
+      return;
+    }
+  __atomic_store_n(&l->state, -1, __ATOMIC_RELEASE);
+}
+
+static _Unwind_Reason_Code camll_unwind_frame(struct _Unwind_Context *ctx,
+                                              void *data)
+{
+  struct camll_unwind *u = data;
+  uintptr_t ip = _Unwind_GetIP(ctx);
+  char *sp = (char *)_Unwind_GetCFA(ctx);
+  struct camll_frame *f = camll_find_frame(ip);
+  if (CAMLL_UNLIKELY(camll_debug_stack > 1))
+    fprintf(stderr, "ip %lx sp %p%s\n", (long)ip, sp, f != NULL ? " frame" : "");
+  if (CAMLL_UNLIKELY(sp == u->prev_sp && ip == u->prev_ip))
+    caml_fatal_error("llvm_of_ocaml: wrong unwind tables at %p", (void *)ip);
+  u->prev_ip = ip;
+  if (u->prev != NULL) camll_learn(u->prev, u->prev_sp, sp, ip);
+  if (f != NULL && u->action != NULL)
+    camll_scan_frame(u->action, u->fdata, sp, f);
+  u->prev = f;
+  u->prev_sp = sp;
+  return _URC_NO_REASON;
+}
+
+static void __attribute__((noinline))
+camll_unwind_scan(scanning_action action, void *fdata)
+{
+  struct camll_unwind u = {action, fdata, NULL, NULL, 0};
+  _Unwind_Backtrace(camll_unwind_frame, &u);
+}
+
+/* The return address of the frame whose stack pointer is [sp], on the
+   stack running */
+struct camll_find_pc {
+  char *sp;
+  uintptr_t pc;
+};
+
+static _Unwind_Reason_Code camll_find_pc_frame(struct _Unwind_Context *ctx,
+                                               void *data)
+{
+  struct camll_find_pc *s = data;
+  if ((char *)_Unwind_GetCFA(ctx) == s->sp) {
+    s->pc = _Unwind_GetIP(ctx);
+    return _URC_END_OF_STACK;
+  }
+  return (char *)_Unwind_GetCFA(ctx) > s->sp ? _URC_END_OF_STACK
+                                             : _URC_NO_REASON;
+}
+
+static uintptr_t CAMLL_NOINLINE camll_pc_at(char *sp)
+{
+  struct camll_find_pc s = {sp, 0};
+  if (sp != NULL) _Unwind_Backtrace(camll_find_pc_frame, &s);
+  return s.pc;
+}
+
+/* The frames from the one at [sp] returning to [pc], then those of the
+   segments below, with the layouts learned: false if one is not known */
+static int camll_fast_walk(scanning_action action, void *fdata, char *sp,
+                           uintptr_t pc, struct camll_link *links)
+{
+  while (1) {
+    /* The frame at the start of a segment is one of generated code */
+    if (sp != NULL && camll_find_frame(pc) == NULL) return 0;
+    while (sp != NULL) {
+      struct camll_frame *f = camll_find_frame(pc);
+      if (f == NULL) break;
+      if (__atomic_load_n(&f->layout->state, __ATOMIC_ACQUIRE) != 1)
+        return 0;
+      if (action != NULL) camll_scan_frame(action, fdata, sp, f);
+      pc = *(uintptr_t *)(sp + f->layout->return_address);
+      sp = sp + f->layout->caller_sp;
+    }
+    if (links == NULL) return 1;
+    sp = links->sp;
+    pc = links->pc;
+    links = links->prev;
+  }
+}
+
+/* Fast when the layouts are known: checked first, so that no frame is
+   scanned twice */
+static int camll_try_fast_walk(scanning_action action, void *fdata, char *sp,
+                               uintptr_t pc, struct camll_link *links)
+{
+  if (!camll_fast_walk(NULL, NULL, sp, pc, links)) return 0;
+  camll_fast_walk(action, fdata, sp, pc, links);
+  return 1;
+}
+
+/* The frames of the fiber running, while its thread is in a blocking
+   section: another thread may scan them then (the backup thread of the
+   domain, or another thread of the domain) */
+struct camll_frozen_frame {
+  char *sp;
+  struct camll_frame *f;
+};
+
+static _Unwind_Reason_Code camll_freeze_frame(struct _Unwind_Context *ctx,
+                                              void *data)
+{
+  struct camll_fiber *fb = data;
+  struct camll_frame *f = camll_find_frame(_Unwind_GetIP(ctx));
+  if (f != NULL) {
+    if (fb->nfrozen == fb->frozen_size) {
+      int size = fb->frozen_size == 0 ? 64 : 2 * fb->frozen_size;
+      struct camll_frozen_frame *a =
+        realloc(fb->frozen, size * sizeof(struct camll_frozen_frame));
+      if (a == NULL) return _URC_END_OF_STACK;
+      fb->frozen = a;
+      fb->frozen_size = size;
+    }
+    fb->frozen[fb->nfrozen].sp = (char *)_Unwind_GetCFA(ctx);
+    fb->frozen[fb->nfrozen].f = f;
+    fb->nfrozen++;
+  }
+  return _URC_NO_REASON;
+}
+
+/* Around the points where the thread may let another one run OCaml code
+   (blocking sections, switches between threads): [blocked] counts them */
+static void camll_freeze_frames(struct camll_fiber *fb)
+{
+  fb->frozen_pc = camll_pc_at(fb->last_sp);
+  fb->nfrozen = -1;
+  if (fb->last_sp == NULL
+      || !camll_fast_walk(NULL, NULL, fb->last_sp, fb->frozen_pc, fb->links)) {
+    struct camll_unwind u = {NULL, NULL, NULL, NULL, 0};
+    fb->nfrozen = 0;
+    _Unwind_Backtrace(camll_freeze_frame, fb);
+    _Unwind_Backtrace(camll_unwind_frame, &u);
+  }
+}
+
+static void CAMLL_NOINLINE camll_freeze(void)
+{
+  struct camll_fiber *fb = camll_running;
+  if (fb == NULL) return;
+  camll_freeze_frames(fb);
+  fb->blocked++;
+}
+
+static void CAMLL_NOINLINE camll_thaw(void)
+{
+  struct camll_fiber *fb = camll_running;
+  if (fb == NULL || fb->blocked == 0) return;
+  if (--fb->blocked > 0) camll_freeze_frames(fb);
+}
+
+/* The hooks of the blocking sections, around those of the runtime or of
+   the systhreads, which set them when initialized */
+static void (*camll_enter_hook)(void);
+static void (*camll_leave_hook)(void);
+
+static void camll_enter_blocking_section(void)
+{
+  camll_freeze();
+  camll_enter_hook();
+}
+
+static void camll_leave_blocking_section(void)
+{
+  camll_leave_hook();
+  camll_thaw();
+}
+
+static void camll_hook_blocking_sections(void)
+{
+  if (caml_enter_blocking_section_hook != camll_enter_blocking_section) {
+    camll_enter_hook = caml_enter_blocking_section_hook;
+    caml_enter_blocking_section_hook = camll_enter_blocking_section;
+  }
+  if (caml_leave_blocking_section_hook != camll_leave_blocking_section) {
+    camll_leave_hook = caml_leave_blocking_section_hook;
+    caml_leave_blocking_section_hook = camll_leave_blocking_section;
+  }
+}
+
+/* The functions wrapped by the linker (--wrap) */
+extern value __real_caml_thread_yield(value) __attribute__((weak));
+extern value __real_caml_thread_initialize(value) __attribute__((weak));
+
+value __wrap_caml_thread_yield(value unit)
+{
+  value r;
+  camll_freeze();
+  r = __real_caml_thread_yield(unit);
+  camll_thaw();
+  return r;
+}
+
+/* The systhreads switch threads in this hook */
+static void (*camll_thread_interrupt_hook)(void);
+
+static void camll_interrupt_hook(void)
+{
+  camll_freeze();
+  camll_thread_interrupt_hook();
+  camll_thaw();
+}
+
+value __wrap_caml_thread_initialize(value unit)
+{
+  value r = __real_caml_thread_initialize(unit);
+  camll_hook_blocking_sections();
+  if (caml_domain_external_interrupt_hook != camll_interrupt_hook) {
+    camll_thread_interrupt_hook = caml_domain_external_interrupt_hook;
+    caml_domain_external_interrupt_hook = camll_interrupt_hook;
+  }
+  return r;
+}
+
+/* A suspended fiber is scanned from its own stack: the scanner switches
+   to it, it scans its frames and switches back */
+struct camll_scan_request {
+  struct camll_fiber *fiber;
+  scanning_action action;
+  void *fdata;
+  camll_context scanner;
+};
+
+static _Thread_local struct camll_scan_request *camll_scan_request = NULL;
+
+static struct camll_scan_request *CAMLL_NOINLINE
+camll_scan_requested(struct camll_fiber *self)
+{
+  struct camll_scan_request *r = camll_scan_request;
+  return r != NULL && r->fiber == self ? r : NULL;
+}
+
+/* The thread which answers a request may not be the one which resumes the
+   fiber next (see [CAMLL_NOINLINE]) */
+static void CAMLL_NOINLINE camll_answer_scans(struct camll_fiber *self)
+{
+  struct camll_scan_request *r;
+  while ((r = camll_scan_requested(self)) != NULL) {
+    camll_unwind_scan(r->action, r->fdata);
+    CAMLL_SWITCH(self->context, r->scanner);
+  }
+}
+
+static void CAMLL_NOINLINE
+camll_restore_scan_request(struct camll_scan_request *r)
+{
+  camll_scan_request = r;
+}
+
+static void camll_scan_suspended(scanning_action action, void *fdata,
+                                 struct camll_fiber *fb)
+{
+  struct camll_scan_request r;
+  struct camll_scan_request *prev = camll_scan_request;
+  r.fiber = fb;
+  r.action = action;
+  r.fdata = fdata;
+  camll_scan_request = &r;
+  CAMLL_SWITCH(r.scanner, fb->context);
+  camll_restore_scan_request(prev);
+}
+
+#endif
+
+#ifndef CAMLL_PORTABLE
+static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
+                              struct camll_link *links)
+{
   while (1) {
     while (sp != NULL) {
       struct camll_frame *f =
@@ -424,26 +808,7 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
         fprintf(stderr, "\n");
       }
       if (f == NULL) break;
-      if (CAMLL_UNLIKELY(camll_debug_stack))
-        for (int i = 0; i < f->nslots; i++) {
-          value v = *(value *)(sp + f->ofs[i]);
-          if (Is_block(v) && v != 0 && (v & 7) == 0 && Is_young(v)
-              && Wosize_val(v) > Max_young_wosize)
-            fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", v, sp,
-                    f->ofs[i], *(void **)(sp - sizeof(void *)));
-        }
-      if (CAMLL_UNLIKELY(f->nderived > 0)) {
-        intnat delta[f->nderived];
-        int32_t *d = f->ofs + f->nslots;
-        for (int i = 0; i < f->nderived; i++)
-          delta[i] = *(value *)(sp + d[2 * i + 1]) - *(value *)(sp + d[2 * i]);
-        for (int i = 0; i < f->nslots; i++)
-          camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
-        for (int i = 0; i < f->nderived; i++)
-          *(value *)(sp + d[2 * i + 1]) = *(value *)(sp + d[2 * i]) + delta[i];
-      } else
-        for (int i = 0; i < f->nslots; i++)
-          camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
+      camll_scan_frame(action, fdata, sp, f);
       sp = sp + f->stack_size + sizeof(void *);
     }
     if (links == NULL) break;
@@ -455,6 +820,7 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
     links = links->prev;
   }
 }
+#endif
 
 /* The fibers [stack] and its parents (the current fibers of the threads,
    and the fibers of the continuations) */
@@ -465,7 +831,23 @@ void caml_scan_stack(scanning_action f, scanning_action_flags fflags,
   (void)gc_regs;
   for (struct camll_fiber *fb = (struct camll_fiber *)stack; fb != NULL;
        fb = fb->parent) {
+#ifdef CAMLL_PORTABLE
+    if (fb->running && !pthread_equal(fb->thread, pthread_self())) {
+      /* Not blocked: its thread has not run OCaml code yet */
+      if (fb->blocked && fb->nfrozen < 0)
+        camll_fast_walk(f, fdata, fb->last_sp, fb->frozen_pc, fb->links);
+      for (int i = 0; fb->blocked && i < fb->nfrozen; i++)
+        camll_scan_frame(f, fdata, fb->frozen[i].sp, fb->frozen[i].f);
+    } else if (fb->running) {
+      if (!camll_try_fast_walk(f, fdata, fb->last_sp, camll_pc_at(fb->last_sp),
+                               fb->links))
+        camll_unwind_scan(f, fdata);
+    } else if (!camll_try_fast_walk(f, fdata, fb->last_sp, fb->last_pc,
+                                    fb->links))
+      camll_scan_suspended(f, fdata, fb);
+#else
     camll_scan_frames(f, fdata, fb->last_sp, fb->links);
+#endif
     if (!fb->running)
       for (struct caml__roots_block *lr = fb->local_roots; lr != NULL;
            lr = lr->next)
@@ -508,9 +890,15 @@ static void camll_init_roots(void)
 
 /* A call from C into generated code: the frames of the generated code
    below are a segment of their own */
+#ifdef CAMLL_PORTABLE
+#define CAMLL_LINK_PC(link) (link).pc = camll_pc_at((link).sp)
+#else
+#define CAMLL_LINK_PC(link)
+#endif
 #define CAMLL_ENTER(link)                                               \
   struct camll_fiber *link##_fiber = camll_running;                     \
   (link).sp = link##_fiber->last_sp;                                    \
+  CAMLL_LINK_PC(link);                                                  \
   (link).bottom = __builtin_frame_address(0);                           \
   (link).prev = link##_fiber->links;                                    \
   link##_fiber->links = &(link);                                        \
@@ -1116,8 +1504,10 @@ value camll_alloc_dummy_function(value size, value arity)
 /* (defined by fiber.c in the bytecode runtime) */
 value caml_global_data = Val_unit;
 
+#ifndef CAMLL_PORTABLE
+
 #if !defined(__x86_64__)
-#error "llvm_of_ocaml: effect handlers are implemented for x86-64 only"
+#error "llvm_of_ocaml: this architecture needs --portable"
 #endif
 
 #define CAMLL_SAVED_REGS 6
@@ -1338,6 +1728,158 @@ static inline struct camll_jump camll_enter(struct camll_fiber *to)
   return (struct camll_jump){to->saved_sp, camll_msg};
 }
 
+#endif
+
+#ifdef CAMLL_PORTABLE
+
+/* The portable runtime: a fiber left waits in a C function called by the
+   generated code ([camll_resume], [camll_perform], [camll_reperform]),
+   switching with [CAMLL_SWITCH]; when it is resumed, it is given a message:
+   a closure, and the arguments to apply it to ([camll_msg_n] arguments in
+   [camll_msg]), which the C function returns to the generated code, which
+   makes the call (as a tail call for the handlers). A fiber which ends
+   gives its parent its handler of values or of exceptions to call. */
+
+_Thread_local int64_t camll_msg_n;
+_Thread_local value camll_msg[3];
+_Thread_local value camll_msg_fn;
+
+/* A fiber which ended, freed once left */
+static _Thread_local struct camll_fiber *camll_ended = NULL;
+
+static void camll_answer_scans(struct camll_fiber *self);
+void camll_fiber_main(void);
+
+#if defined(__x86_64__)
+__asm__(".text\n"
+        ".globl camll_swap\n"
+        ".type camll_swap, @function\n"
+        "camll_swap:\n"
+        "  pushq %rbp\n"
+        "  pushq %rbx\n"
+        "  pushq %r12\n"
+        "  pushq %r13\n"
+        "  pushq %r14\n"
+        "  pushq %r15\n"
+        "  movq %rsp, (%rdi)\n"
+        "  movq %rsi, %rsp\n"
+        "  popq %r15\n"
+        "  popq %r14\n"
+        "  popq %r13\n"
+        "  popq %r12\n"
+        "  popq %rbx\n"
+        "  popq %rbp\n"
+        "  retq\n"
+        ".size camll_swap, .-camll_swap\n");
+
+/* The first switch to the fiber returns to [camll_fiber_main], whose
+   return address is null (the end of the stack for the unwinder) */
+static void camll_init_context(struct camll_fiber *f, char *stack,
+                               size_t size)
+{
+  char *top = stack + size - 2 * sizeof(void *);
+  ((void **)top)[1] = NULL;
+  ((void **)top)[0] = (void *)camll_fiber_main;
+  top -= 6 * sizeof(void *);
+  memset(top, 0, 6 * sizeof(void *));
+  f->context = top;
+}
+#elif defined(__aarch64__)
+__asm__(".text\n"
+        ".globl camll_swap\n"
+        ".type camll_swap, %function\n"
+        "camll_swap:\n"
+        "  sub sp, sp, #176\n"
+        "  stp x19, x20, [sp, #0]\n"
+        "  stp x21, x22, [sp, #16]\n"
+        "  stp x23, x24, [sp, #32]\n"
+        "  stp x25, x26, [sp, #48]\n"
+        "  stp x27, x28, [sp, #64]\n"
+        "  stp x29, x30, [sp, #80]\n"
+        "  stp d8, d9, [sp, #96]\n"
+        "  stp d10, d11, [sp, #112]\n"
+        "  stp d12, d13, [sp, #128]\n"
+        "  stp d14, d15, [sp, #144]\n"
+        "  mov x9, sp\n"
+        "  str x9, [x0]\n"
+        "  mov sp, x1\n"
+        "  ldp x19, x20, [sp, #0]\n"
+        "  ldp x21, x22, [sp, #16]\n"
+        "  ldp x23, x24, [sp, #32]\n"
+        "  ldp x25, x26, [sp, #48]\n"
+        "  ldp x27, x28, [sp, #64]\n"
+        "  ldp x29, x30, [sp, #80]\n"
+        "  ldp d8, d9, [sp, #96]\n"
+        "  ldp d10, d11, [sp, #112]\n"
+        "  ldp d12, d13, [sp, #128]\n"
+        "  ldp d14, d15, [sp, #144]\n"
+        "  add sp, sp, #176\n"
+        "  ret\n"
+        ".size camll_swap, .-camll_swap\n"
+        ".globl camll_fiber_start\n"
+        ".type camll_fiber_start, %function\n"
+        "camll_fiber_start:\n"
+        "  mov x29, xzr\n"
+        "  mov x30, xzr\n"
+        "  b camll_fiber_main\n"
+        ".size camll_fiber_start, .-camll_fiber_start\n");
+
+void camll_fiber_start(void);
+
+/* The first switch to the fiber returns to [camll_fiber_start], which
+   calls [camll_fiber_main] with a null return address (the end of the
+   stack for the unwinder) */
+static void camll_init_context(struct camll_fiber *f, char *stack,
+                               size_t size)
+{
+  char *top = stack + size - 176;
+  memset(top, 0, 176);
+  ((void **)top)[11] = (void *)camll_fiber_start;
+  f->context = top;
+}
+#else
+static void camll_init_context(struct camll_fiber *f, char *stack,
+                               size_t size)
+{
+  getcontext(&f->context);
+  f->context.uc_stack.ss_sp = stack;
+  f->context.uc_stack.ss_size = size;
+  f->context.uc_link = NULL;
+  makecontext(&f->context, camll_fiber_main, 0);
+}
+#endif
+
+/* Switch from the running fiber to [to], with a message */
+static void CAMLL_NOINLINE camll_switch_to(struct camll_fiber *to)
+{
+  struct camll_fiber *from = camll_running;
+  from->local_roots = Caml_state->local_roots;
+  from->external_raise = Caml_state->external_raise;
+  from->running = 0;
+  to->running = 1;
+  to->thread = pthread_self();
+  camll_running = to;
+  camll_stack_limit = to->stack_limit;
+  Caml_state->current_stack = (struct stack_info *)to;
+  Caml_state->local_roots = to->local_roots;
+  Caml_state->external_raise = to->external_raise;
+  CAMLL_SWITCH(from->context, to->context);
+  camll_answer_scans(from);
+}
+
+/* Back on a fiber: the closure of the message */
+static value CAMLL_NOINLINE camll_take_message(void)
+{
+  if (camll_ended != NULL) {
+    struct camll_fiber *f = camll_ended;
+    camll_ended = NULL;
+    caml_free_stack((struct stack_info *)f);
+  }
+  return camll_msg_fn;
+}
+
+#endif
+
 /* The native stacks of the fibers: reserved, committed when used, with a
    guard page; those of the fibers which ended are kept for the next ones */
 #ifndef CAMLL_FIBER_STACK_SIZE
@@ -1359,7 +1901,7 @@ static struct camll_fiber *camll_new_fiber(void)
     camll_free_count--;
   } else {
     char *stack;
-    f = malloc(sizeof(struct camll_fiber));
+    f = calloc(1, sizeof(struct camll_fiber));
     if (f == NULL) return NULL;
     stack = mmap(NULL, CAMLL_FIBER_STACK_SIZE, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1,
@@ -1372,8 +1914,13 @@ static struct camll_fiber *camll_new_fiber(void)
     f->stack = stack;
     f->stack_size = CAMLL_FIBER_STACK_SIZE;
     f->stack_limit = (uintptr_t)stack + CAMLL_STACK_RESERVE;
+#ifdef CAMLL_PORTABLE
+    /* It starts in [camll_fiber_main], where it stays once ended */
+    camll_init_context(f, stack, CAMLL_FIBER_STACK_SIZE);
+#endif
   }
   f->id = atomic_fetch_add(&camll_fiber_id, 1);
+#ifndef CAMLL_PORTABLE
   /* Stacks starting at different offsets in their page: on some
      processors, the accesses to the stack of the fiber left and of the
      fiber resumed would alias otherwise */
@@ -1381,6 +1928,9 @@ static struct camll_fiber *camll_new_fiber(void)
         - 2 * sizeof(void *) - CAMLL_SAVED_REGS * sizeof(void *);
   memset(top, 0, CAMLL_SAVED_REGS * sizeof(void *));
   f->saved_sp = top;
+#else
+  (void)top;
+#endif
   f->last_sp = NULL;
   f->links = NULL;
   f->parent = NULL;
@@ -1388,8 +1938,49 @@ static struct camll_fiber *camll_new_fiber(void)
   f->external_raise = NULL;
   f->running = 0;
   f->next_free = NULL;
+#ifdef CAMLL_PORTABLE
+  f->blocked = 0;
+#endif
   return f;
 }
+
+#ifdef CAMLL_PORTABLE
+/* The bottom of the native stack of a fiber: runs the closure of the first
+   message, then gives the parent the handler of its result. The fiber is
+   then freed by the parent, its stack kept for another fiber, which starts
+   again here. */
+/* [f] applied to [x] (defined by the generated code) */
+extern value camll_fiber_apply(value f, value x);
+
+static void CAMLL_NOINLINE camll_fiber_finish(struct camll_fiber *self, value r)
+{
+  if (Is_exception_result(r)) {
+    camll_msg_fn = self->hexn;
+    camll_msg[0] = Extract_exception(r);
+  } else {
+    camll_msg_fn = self->hval;
+    camll_msg[0] = r;
+  }
+  camll_msg_n = 1;
+  camll_ended = self;
+  camll_switch_to(self->parent);
+}
+
+/* The fiber may be resumed by another thread during the call: the
+   thread-local variables are reached again in a function called after */
+static void CAMLL_NOINLINE camll_fiber_run(void)
+{
+  struct camll_fiber *self = camll_running;
+  value r = camll_fiber_apply(camll_msg_fn, camll_msg[0]);
+  camll_fiber_finish(self, r);
+}
+
+void camll_fiber_main(void)
+{
+  while (1) camll_fiber_run();
+}
+
+#endif
 
 value camll_alloc_stack(value hval, value hexn, value heff)
 {
@@ -1425,6 +2016,9 @@ struct stack_info *caml_alloc_main_stack(uintnat init_wsize)
 void caml_free_stack(struct stack_info *stack)
 {
   struct camll_fiber *f = (struct camll_fiber *)stack;
+#ifdef CAMLL_PORTABLE
+  if (f->stack == NULL) free(f->frozen);
+#endif
   if (f->stack == NULL) {
     free(f);
     return;
@@ -1436,6 +2030,9 @@ void caml_free_stack(struct stack_info *stack)
     camll_free_count++;
   } else {
     munmap(f->stack, f->stack_size);
+#ifdef CAMLL_PORTABLE
+    free(f->frozen);
+#endif
     free(f);
   }
 }
@@ -1509,6 +2106,8 @@ void caml_continuation_replace(value cont, struct stack_info *stk)
 {
   Field(cont, 0) = Val_ptr(stk);
 }
+
+#ifndef CAMLL_PORTABLE
 
 /* [%resume]: run the fibers [stack] to [tail] (or [stack] alone), whose
    last one gets the running fiber as parent, from the call of [f] to
@@ -1622,6 +2221,106 @@ struct camll_jump camll_fiber_end(value r)
   self->running = 0;
   return camll_enter(self->parent);
 }
+
+#else
+
+/* [%resume]: run the fibers [stack] to [tail] (or [stack] alone), whose
+   last one gets the running fiber as parent, from the call of [f] to
+   [arg]. Returns the handler to call, once they end or perform an
+   effect. */
+static value camll_resume_fiber(value stack, value f, value arg, value tail)
+{
+  struct camll_fiber *fb = Ptr_val(stack), *last = Ptr_val(tail);
+  if (fb == NULL)
+    return camll_ccall0((camll_prim0)caml_raise_continuation_already_resumed);
+  if (last == NULL) last = fb;
+  last->parent = camll_running;
+  camll_msg_fn = f;
+  camll_msg[0] = arg;
+  camll_msg_n = 1;
+  camll_switch_to(fb);
+  return camll_take_message();
+}
+
+/* The return address in the generated code calling, for the scans of the
+   fiber while suspended */
+#define CAMLL_SUSPENDED_PC                                                  \
+  camll_running->last_pc = (uintptr_t)__builtin_return_address(0)
+
+value camll_resume(value stack, value f, value arg, value tail)
+{
+  CAMLL_SUSPENDED_PC;
+  return camll_resume_fiber(stack, f, arg, tail);
+}
+
+/* [%perform]: give the parent its effect handler to call with the
+   effect, the continuation (allocated by the generated code) and the
+   running fiber. Returns the closure to call once resumed. */
+value camll_perform(value eff, value cont)
+{
+  CAMLL_SUSPENDED_PC;
+  struct camll_fiber *self = camll_running, *parent = self->parent;
+  if (parent == NULL) {
+    value exn = caml_make_unhandled_effect_exn(eff);
+    return Make_exception_result(exn);
+  }
+  Field(cont, 0) = Val_ptr(self);
+  Field(cont, 1) = Val_ptr(self);
+  self->parent = NULL;
+  camll_msg_fn = self->heff;
+  camll_msg[0] = eff;
+  camll_msg[1] = cont;
+  camll_msg[2] = Val_ptr(self);
+  camll_msg_n = 3;
+  camll_switch_to(parent);
+  return camll_take_message();
+}
+
+/* [%reperform]: an effect not handled by the handler of the running fiber
+   goes to the handler of its parent, the fiber added to the
+   continuation */
+value camll_reperform(value eff, value cont, value tail)
+{
+  CAMLL_SUSPENDED_PC;
+  struct camll_fiber *self = camll_running, *parent = self->parent;
+  struct camll_fiber *cont_tail = Ptr_val(tail);
+  if (parent == NULL) {
+    CAMLparam2(eff, cont);
+    CAMLlocal2(exn, stack);
+    exn = caml_make_unhandled_effect_exn(eff);
+    stack = caml_continuation_use_noexc(cont);
+    CAMLdrop;
+    if (Ptr_val(stack) == NULL)
+      return camll_ccall0((camll_prim0)caml_raise_continuation_already_resumed);
+    return camll_resume_fiber(stack, camll_raise_closure, exn, tail);
+  }
+  /* The frames of the running fiber, which go to the continuation, may
+     hold values of the minor heap: the continuation must be in the minor
+     heap too, so that the minor GC scans its fibers when promoting it
+     (OCaml pops the frames of the handler first) */
+  if (!Is_young(cont)) {
+    CAMLparam2(eff, cont);
+    CAMLlocal1(young);
+    young = caml_alloc_small(2, Cont_tag);
+    Field(young, 0) = Field(cont, 0);
+    Field(young, 1) = Field(cont, 1);
+    Field(cont, 0) = Val_ptr(NULL);
+    cont = young;
+    CAMLdrop;
+  }
+  self->parent = NULL;
+  cont_tail->parent = self;
+  Field(cont, 1) = Val_ptr(self);
+  camll_msg_fn = self->heff;
+  camll_msg[0] = eff;
+  camll_msg[1] = cont;
+  camll_msg[2] = Val_ptr(self);
+  camll_msg_n = 3;
+  camll_switch_to(parent);
+  return camll_take_message();
+}
+
+#endif
 
 /* The rest of fiber.c */
 int caml_try_realloc_stack(asize_t required_space)
@@ -2260,6 +2959,27 @@ value camll_register_unit(const char *name, value v)
    but not committed: the system stack is often limited to 8 MB, whereas
    OCaml programs may recurse deeply (List.map...) */
 
+#if defined(CAMLL_PORTABLE) && !defined(CAMLL_ASM_SWAP)
+static ucontext_t camll_main_context;
+static void (*camll_main_f)(void *);
+static void *camll_main_arg;
+
+static void camll_main_start(void) { camll_main_f(camll_main_arg); }
+
+static void camll_run_on_stack(void (*f)(void *), void *arg, char *stack,
+                               size_t size)
+{
+  ucontext_t uc;
+  camll_main_f = f;
+  camll_main_arg = arg;
+  getcontext(&uc);
+  uc.uc_stack.ss_sp = stack;
+  uc.uc_stack.ss_size = size;
+  uc.uc_link = &camll_main_context;
+  makecontext(&uc, camll_main_start, 0);
+  swapcontext(&camll_main_context, &uc);
+}
+#else
 void camll_run_on_stack(void (*f)(void *), void *arg, char *stack_top);
 
 #if defined(__x86_64__)
@@ -2293,6 +3013,7 @@ __asm__(".text\n"
         "  ret\n"
         ".size camll_run_on_stack, .-camll_run_on_stack\n");
 #endif
+#endif
 
 static void camll_run_program(void *arg)
 {
@@ -2306,6 +3027,29 @@ static void camll_run_program(void *arg)
   if (Is_exception_result(res))
     caml_fatal_uncaught_exception(Extract_exception(res));
 }
+
+#ifdef CAMLL_PORTABLE
+/* The thread-local variables of the runtime reached by the generated code
+   (see Ll_target.tls): their addresses, and their offsets from the thread
+   pointer on AArch64 */
+#define CAMLL_TLS_VARIABLES(X)                                              \
+  X(caml_state) X(camll_running) X(camll_stack_limit) X(camll_args)         \
+  X(camll_msg) X(camll_msg_n)
+#define CAMLL_TLS_ADDRESS(name)                                             \
+  void *camll_tlsaddr_##name(void) { return (void *)&name; }
+CAMLL_TLS_VARIABLES(CAMLL_TLS_ADDRESS)
+#if defined(__aarch64__)
+#define CAMLL_TLS_OFFSET(name) intptr_t camll_tlsofs_##name;
+CAMLL_TLS_VARIABLES(CAMLL_TLS_OFFSET)
+#define CAMLL_TLS_INIT(name)                                                \
+  camll_tlsofs_##name = (char *)&name - (char *)__builtin_thread_pointer();
+static void camll_init_tls(void) { CAMLL_TLS_VARIABLES(CAMLL_TLS_INIT) }
+#else
+static void camll_init_tls(void) {}
+#endif
+#else
+static void camll_init_tls(void) {}
+#endif
 
 /* The segment of the executable holding the code */
 struct camll_segment {
@@ -2335,6 +3079,7 @@ void camll_main(char **argv)
   char *stack;
   size_t stack_size;
 
+  camll_init_tls();
   caml_parse_ocamlrunparam();
   if (!caml_startup_aux(0)) return;
   caml_init_codefrag();
@@ -2358,6 +3103,9 @@ void camll_main(char **argv)
                                   DIGEST_LATER, NULL);
   }
   camll_init_roots();
+#ifdef CAMLL_PORTABLE
+  camll_hook_blocking_sections();
+#endif
   caml_register_generational_global_root(&caml_global_data);
   caml_modify_generational_global_root(
       &caml_global_data, caml_alloc(camll_global_data_size, 0));
@@ -2378,8 +3126,13 @@ void camll_main(char **argv)
     caml_fatal_error("llvm_of_ocaml: cannot allocate the stack");
   /* A guard page */
   mprotect(stack, 4096, PROT_NONE);
+#if defined(CAMLL_PORTABLE) && !defined(CAMLL_ASM_SWAP)
+  camll_run_on_stack(camll_run_program, stack + CAMLL_STACK_RESERVE, stack,
+                     stack_size);
+#else
   camll_run_on_stack(camll_run_program, stack + CAMLL_STACK_RESERVE,
                      stack + stack_size);
+#endif
 }
 
 #ifndef CAMLL_NO_MAIN

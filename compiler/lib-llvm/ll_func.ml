@@ -149,6 +149,56 @@ let is_effect_primitive name =
   | "%resume" | "%perform" | "%reperform" -> true
   | _ -> false
 
+(* The portable runtime switches fibers, then returns the closure to call
+   ([camll_msg_n] arguments in [camll_msg]): a handler (with 1 or 3
+   arguments) or the function resuming the continuation (1 argument) *)
+let returned_closure_call ctx traps name fn args ~tail =
+  let b = ctx.b in
+  record_sp ctx;
+  let h =
+    ins b "call ptr addrspace(1) @%s(%s)" fn (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+  in
+  check_exn ctx traps h;
+  let msg i = ins b "load ptr addrspace(1), ptr %s" (ins b "getelementptr inbounds [3 x ptr addrspace(1)], ptr %s, i64 0, i64 %d" (tls b "camll_msg") i) in
+  let call n =
+    ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
+    let a = List.init ~len:n ~f:msg in
+    let text = Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args b (List.map a ~f:(fun v -> vt, v)) (vt, h)) in
+    if tail
+    then (
+      let r = ins b "musttail call %s" text in
+      emitf b "ret %s %s" vt r;
+      None)
+    else Some (ins b "call %s" text, current_label b)
+  in
+  let result =
+    if String.equal name "%perform"
+    then call 1
+    else
+      let n = ins b "load i64, ptr %s" (tls b "camll_msg_n") in
+      let one = fresh_label b "M" and three = fresh_label b "M" in
+      emitf b "br i1 %s, label %%%s, label %%%s" (ins b "icmp eq i64 %s, 1" n) one three;
+      switch_to b one;
+      let r1 = call 1 in
+      switch_to b three;
+      let r3 = call 3 in
+      match r1, r3 with
+      | Some (r1, l1), Some (r3, l3) ->
+          let j = fresh_label b "J" in
+          switch_to b l1;
+          emitf b "br label %%%s" j;
+          switch_to b l3;
+          emitf b "br label %%%s" j;
+          switch_to b j;
+          Some (ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" vt r1 l1 r3 l3, j)
+      | _ -> None
+  in
+  match result with
+  | Some (r, _) ->
+      check_exn ctx traps r;
+      Some r
+  | None -> None
+
 let effect_call ctx traps name args ~tail =
   let b = ctx.b in
   let args = List.map args ~f:(fun a -> (prim_arg ctx a).get Val) in
@@ -168,28 +218,31 @@ let effect_call ctx traps name args ~tail =
       args @ [ cont ])
     else args
   in
-  let text =
-    Printf.sprintf
-      "tailcc %s @%s(%s)"
-      vt
-      fn
-      (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
-  in
-  if tail
-  then (
-    let r = ins b "musttail call %s" text in
-    emitf b "ret %s %s" vt r;
-    None)
+  if !Ll_target.portable
+  then returned_closure_call ctx traps name fn args ~tail
   else
-    let r = ins b "call %s" text in
-    check_exn ctx traps r;
-    Some r
+    let text =
+      Printf.sprintf
+        "tailcc %s @%s(%s)"
+        vt
+        fn
+        (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+    in
+    if tail
+    then (
+      let r = ins b "musttail call %s" text in
+      emitf b "ret %s %s" vt r;
+      None)
+    else
+      let r = ins b "call %s" text in
+      check_exn ctx traps r;
+      Some r
 
 (* A poll: the asynchronous actions (switches to other threads, signals,
    stop-the-world requests of the other domains...) when requested *)
 let poll ctx traps =
   let b = ctx.b in
-  let ds = ins b "load ptr, ptr @caml_state" in
+  let ds = ins b "load ptr, ptr %s" (tls b "caml_state") in
   let lim = ins b "load atomic i64, ptr %s monotonic, align 8" ds in
   let yp = ins b "load i64, ptr %s" (ins b "getelementptr inbounds i8, ptr %s, i64 8" ds) in
   let p = fresh_label b "P" and n = fresh_label b "N" in
@@ -206,8 +259,12 @@ let poll ctx traps =
    fiber *)
 let check_stack ctx traps =
   let b = ctx.b in
-  let sp = ins b "call i64 @llvm.read_register.i64(metadata !7)" in
-  let lim = ins b "load i64, ptr @camll_stack_limit" in
+  let sp =
+    if !Ll_target.portable
+    then ins b "ptrtoint ptr %s to i64" (ins b "call ptr @llvm.stacksave.p0()")
+    else ins b "call i64 @llvm.read_register.i64(metadata !7)"
+  in
+  let lim = ins b "load i64, ptr %s" (tls b "camll_stack_limit") in
   let o = fresh_label b "O" and n = fresh_label b "N" in
   emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp ult i64 %s, %s" sp lim) o n unlikely;
   switch_to b o;

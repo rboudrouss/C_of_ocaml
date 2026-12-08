@@ -11,6 +11,8 @@
 #   REF=bytecode   compare with the output of ocamlrun rather than the
 #                  .expected files
 #   JOBS           parallel jobs (default: the number of processors)
+#   RUNTIME_CFLAGS options of clang for the runtime (default: -DCAMLL_PORTABLE
+#                  -fPIC with --portable in LLOO_FLAGS)
 #   WORKDIR        where to build the tests (default: a temporary directory)
 #
 # opt, llc, clang and ocamlfind must be in PATH.
@@ -23,6 +25,10 @@ JOBS=${JOBS:-$(nproc)}
 LLOO_FLAGS=${LLOO_FLAGS:-}
 OCAMLC_FLAGS=${OCAMLC_FLAGS:--g}
 LIBDIR=$(ocamlfind ocamlc -where)
+case " $LLOO_FLAGS " in
+  *" --portable "*) RUNTIME_CFLAGS=${RUNTIME_CFLAGS:--DCAMLL_PORTABLE -fPIC} ;;
+esac
+RUNTIME_CFLAGS=${RUNTIME_CFLAGS:-}
 export LLVM_OF_OCAML LLOO_FLAGS OCAMLC_FLAGS
 
 run_test() {
@@ -87,7 +93,7 @@ fi
 mkdir -p "$WORKDIR"
 export WORKDIR
 "$LLVM_OF_OCAML" --runtime-files "$WORKDIR" || exit 1
-clang -O2 -fno-strict-aliasing -fwrapv -I"$LIBDIR" -c "$WORKDIR/camll_runtime.c" \
+clang $RUNTIME_CFLAGS -O2 -fno-strict-aliasing -fwrapv -I"$LIBDIR" -c "$WORKDIR/camll_runtime.c" \
   -o "$WORKDIR/camll_runtime.o" || exit 1
 
 if [ $# -gt 0 ]; then

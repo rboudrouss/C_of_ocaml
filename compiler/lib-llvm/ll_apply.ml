@@ -82,7 +82,7 @@ let apply buf n =
   List.iteri args ~f:(fun i x ->
       emitf b "store %s %s, ptr %s" vt x (ins b "getelementptr %s, ptr %s, i64 %d" vt a i));
   let sp = ins b "call ptr @llvm.stacksave.p0()" in
-  emitf b "store ptr %s, ptr %s" sp (ins b "load ptr, ptr @camll_running");
+  emitf b "store ptr %s, ptr %s" sp (ins b "load ptr, ptr %s" (tls b "camll_running"));
   let r = ins b "call %s @camll_apply_slow(%s %%f, i64 %d, ptr %s)" vt vt n a in
   emitf b "ret %s %s" vt r;
   Printf.bprintf buf "define internal tailcc %s @camll_apply%d(%s) %s {\n" vt n ptext gc;
@@ -118,7 +118,6 @@ let pap buf ~max_arity m =
   Printf.bprintf buf "define internal tailcc %s @camll_pap%d(%s) %s {\n" vt m ptext gc;
   finish b buf
 
-(* [camll_call_exact f n args], called by the runtime *)
 (* The applications of the handlers and of the functions resuming the
    continuations, called by the runtime *)
 let effect_apply buf =
@@ -139,6 +138,7 @@ let effect_apply buf =
         params
         vt)
 
+(* [camll_call_exact f n args], called by the runtime *)
 let call_exact buf ~max_arity =
   let b = create () in
   emitf
@@ -193,9 +193,6 @@ declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
 declare ptr addrspace(1) @camll_raise_zero_divide()
 declare ptr addrspace(1) @camll_raise_bound_error()
 declare ptr addrspace(1) @camll_alloc_stack(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare tailcc ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare tailcc ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
-declare tailcc ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_poll()
 declare void @camll_bt_call(ptr)
 declare void @camll_bt_raise(ptr addrspace(1), ptr, i32)
@@ -228,7 +225,8 @@ declare noalias ptr addrspace(1) @camll_alloc_fn(i64, i64) #4
 
 define ptr addrspace(1) @camll_alloc(i64 %wosize, i64 %hd) #2 gc "statepoint-example" {
 entry:
-  %ds = load ptr, ptr @caml_state
+  %dsp = call ptr @camll_tls.caml_state()
+  %ds = load ptr, ptr %dsp
   %ypp = getelementptr inbounds i8, ptr %ds, i64 8
   %yp = load ptr, ptr %ypp
   %bytes = shl i64 %wosize, 3
@@ -241,7 +239,8 @@ entry:
   br i1 %c, label %gc, label %ok, !prof !0
 gc:
   %sp = call ptr @llvm.stacksave.p0()
-  %fiber = load ptr, ptr @camll_running
+  %fiberp = call ptr @camll_tls.camll_running()
+  %fiber = load ptr, ptr %fiberp
   store ptr %sp, ptr %fiber
   call void @camll_alloc_gc(i64 %wosize)
   %yp2 = load ptr, ptr %ypp
@@ -274,7 +273,8 @@ entry:
   %ints = icmp ne i64 %li, 0
   br i1 %ints, label %store, label %check
 check:
-  %ds = load ptr, ptr @caml_state
+  %dsp = call ptr @camll_tls.caml_state()
+  %ds = load ptr, ptr %dsp
   %ysp = getelementptr inbounds i8, ptr %ds, i64 16
   %ysi = load i64, ptr %ysp
   %ys = inttoptr i64 %ysi to ptr addrspace(1)
@@ -295,9 +295,78 @@ slow:
 
 |}
 
-let epilogue =
-  {|
-attributes #0 = { nounwind "frame-pointer"="none" "no-realign-stack" }
+(* The address of each thread-local variable, never kept across calls when
+   the thread pointer is in a register (see [Ll_target.tls]) *)
+let tls_helpers () =
+  String.concat
+    ~sep:""
+    (List.map
+       (List.filter Ll_target.tls_variables ~f:(fun name ->
+            !Ll_target.portable || not (List.mem ~eq:String.equal name [ "camll_msg"; "camll_msg_n" ])))
+       ~f:(fun name ->
+         let body =
+           match !Ll_target.tls with
+           | Ll_target.Direct -> Printf.sprintf "  ret ptr @%s\n" name
+           | Aarch64_thread_pointer ->
+               Printf.sprintf
+                 "  %%tp = call ptr asm sideeffect \"mrs $0, TPIDR_EL0\", \"=r\"() #1\n\
+                 \  %%o = load i64, ptr @camll_tlsofs_%s, !invariant.load !8\n\
+                 \  %%a = getelementptr i8, ptr %%tp, i64 %%o\n\
+                 \  ret ptr %%a\n"
+                 name
+           | Call -> Printf.sprintf "  %%a = call ptr @camll_tlsaddr_%s()\n  ret ptr %%a\n" name
+         in
+         let decl =
+           match !Ll_target.tls with
+           | Ll_target.Direct -> ""
+           | Aarch64_thread_pointer -> Printf.sprintf "@camll_tlsofs_%s = external global i64\n" name
+           | Call -> Printf.sprintf "declare ptr @camll_tlsaddr_%s() #1\n" name
+         in
+         Printf.sprintf "%sdefine internal ptr @camll_tls.%s() #2 {\n%s}\n" decl name body))
+
+(* [camll_fiber_apply f x], called by the portable runtime at the bottom of
+   the fibers *)
+let fiber_apply buf =
+  Printf.bprintf
+    buf
+    "define %s @camll_fiber_apply(%s %%f, %s %%x) %s {\n\
+    \  %%r = call tailcc %s @camll_apply1(%s %%x, %s %%f)\n\
+    \  ret %s %%r\n\
+     }\n"
+    vt
+    vt
+    vt
+    gc
+    vt
+    vt
+    vt
+    vt
+
+(* The runtime switches fibers then jumps to the closure to call, or, when
+   portable, returns it with its arguments *)
+let effect_declarations () =
+  let cc = if !Ll_target.portable then "" else "tailcc " in
+  Printf.sprintf
+    "declare %sptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr \
+     addrspace(1), ptr addrspace(1))\n\
+     declare %sptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))\n\
+     declare %sptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr \
+     addrspace(1))\n\
+     %s"
+    cc
+    cc
+    cc
+    (if !Ll_target.portable
+     then
+       "@camll_msg_n = external thread_local(initialexec) global i64\n\
+        @camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]\n"
+     else "")
+
+let epilogue () =
+  Printf.sprintf
+    "\nattributes #0 = { nounwind %s\"frame-pointer\"=\"none\" \"no-realign-stack\" }\n%s"
+    (if !Ll_target.portable then "uwtable " else "")
+    {|attributes #1 = { "gc-leaf-function" }
 attributes #1 = { "gc-leaf-function" }
 attributes #2 = { alwaysinline nounwind }
 attributes #3 = { nounwind willreturn memory(none) "gc-leaf-function" }
