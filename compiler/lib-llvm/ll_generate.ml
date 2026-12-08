@@ -308,7 +308,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   set_signatures prog;
   translate_all prog;
   (* The applications *)
-  let max_apply = IntSet.fold max prog.apply_arities 0 in
+  let max_apply = IntSet.fold max prog.apply_arities 3 in
   let max_arity = max prog.max_arity max_apply in
   let helpers = Buffer.create 65536 in
   for n = 1 to max_apply do
@@ -318,6 +318,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
     Ll_apply.pap helpers ~max_arity m
   done;
   Ll_apply.call_exact helpers ~max_arity;
+  Ll_apply.effect_apply helpers;
   (* The tables *)
   let tables = Buffer.create 4096 in
   Printf.bprintf tables "@camll_global_data_size = constant i64 %d\n" (global_data_size p);

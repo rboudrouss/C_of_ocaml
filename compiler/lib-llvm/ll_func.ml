@@ -140,10 +140,10 @@ let apply ctx x ~f ~args ~exact =
         ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
         Val, true, Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args ctx.b args (vt, fv)))
 
-(* Effect handlers: the runtime switches fibers, then returns the closure to
-   call ([camll_msg_n] arguments in [camll_msg]), a handler (with 1 or 3
-   arguments) or the function resuming a continuation (1 argument). The
-   call is a tail call when the primitive is in tail position. *)
+(* Effect handlers: the runtime switches fibers, and jumps to the closure
+   to call on the fiber resumed. The result of [%perform] is the value the
+   fiber is resumed with, that of [%resume] the value of the handler which
+   returns. *)
 let is_effect_primitive name =
   match name with
   | "%resume" | "%perform" | "%reperform" -> true
@@ -168,50 +168,22 @@ let effect_call ctx traps name args ~tail =
       args @ [ cont ])
     else args
   in
-  record_sp ctx;
-  let h =
-    ins b "call ptr addrspace(1) @%s(%s)" fn (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+  let text =
+    Printf.sprintf
+      "tailcc %s @%s(%s)"
+      vt
+      fn
+      (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
   in
-  check_exn ctx traps h;
-  let msg i = ins b "load ptr addrspace(1), ptr getelementptr inbounds ([3 x ptr addrspace(1)], ptr @camll_msg, i64 0, i64 %d)" i in
-  let call n =
-    ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
-    let a = List.init ~len:n ~f:msg in
-    let text = Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args b (List.map a ~f:(fun v -> vt, v)) (vt, h)) in
-    if tail
-    then (
-      let r = ins b "musttail call %s" text in
-      emitf b "ret %s %s" vt r;
-      None)
-    else Some (ins b "call %s" text, current_label b)
-  in
-  let result =
-    if String.equal name "%perform"
-    then call 1
-    else
-      let n = ins b "load i64, ptr @camll_msg_n" in
-      let one = fresh_label b "M" and three = fresh_label b "M" in
-      emitf b "br i1 %s, label %%%s, label %%%s" (ins b "icmp eq i64 %s, 1" n) one three;
-      switch_to b one;
-      let r1 = call 1 in
-      switch_to b three;
-      let r3 = call 3 in
-      match r1, r3 with
-      | Some (r1, l1), Some (r3, l3) ->
-          let j = fresh_label b "J" in
-          switch_to b l1;
-          emitf b "br label %%%s" j;
-          switch_to b l3;
-          emitf b "br label %%%s" j;
-          switch_to b j;
-          Some (ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" vt r1 l1 r3 l3, j)
-      | _ -> None
-  in
-  match result with
-  | Some (r, _) ->
-      check_exn ctx traps r;
-      Some r
-  | None -> None
+  if tail
+  then (
+    let r = ins b "musttail call %s" text in
+    emitf b "ret %s %s" vt r;
+    None)
+  else
+    let r = ins b "call %s" text in
+    check_exn ctx traps r;
+    Some r
 
 (* A poll: the asynchronous actions (switches to other threads, signals,
    stop-the-world requests of the other domains...) when requested *)

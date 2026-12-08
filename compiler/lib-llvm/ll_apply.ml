@@ -119,6 +119,26 @@ let pap buf ~max_arity m =
   finish b buf
 
 (* [camll_call_exact f n args], called by the runtime *)
+(* The applications of the handlers and of the functions resuming the
+   continuations, called by the runtime *)
+let effect_apply buf =
+  List.iter [ 1; 3 ] ~f:(fun n ->
+      let args = List.init ~len:n ~f:(fun i -> Printf.sprintf "%s %%a%d" vt i) in
+      let params = String.concat ~sep:", " (args @ [ vt ^ " %f" ]) in
+      Printf.bprintf
+        buf
+        "define tailcc %s @camll_effect_apply%d(%s) #0 gc \"statepoint-example\" {\n\
+        \  %%r = musttail call tailcc %s @camll_apply%d(%s)\n\
+        \  ret %s %%r\n\
+         }\n"
+        vt
+        n
+        params
+        vt
+        n
+        params
+        vt)
+
 let call_exact buf ~max_arity =
   let b = create () in
   emitf
@@ -152,8 +172,6 @@ declare i64 @llvm.bswap.i64(i64)
 @camll_args = external thread_local(initialexec) global [256 x i64]
 @camll_running = external thread_local(initialexec) global ptr
 @camll_stack_limit = external thread_local(initialexec) global i64
-@camll_msg_n = external thread_local(initialexec) global i64
-@camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]
 @caml_global_data = external global ptr addrspace(1)
 @caml_int64_ops = external global i8
 @caml_int32_ops = external global i8
@@ -174,9 +192,9 @@ declare ptr addrspace(1) @camll_ccall5(ptr, ptr addrspace(1), ptr addrspace(1), 
 declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
 declare ptr addrspace(1) @camll_raise_zero_divide()
 declare ptr addrspace(1) @camll_raise_bound_error()
-declare ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare tailcc ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
+declare tailcc ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))
+declare tailcc ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_poll()
 declare void @camll_bt_call(ptr)
 declare void @camll_bt_raise(ptr addrspace(1), ptr, i32)
