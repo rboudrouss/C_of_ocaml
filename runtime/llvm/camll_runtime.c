@@ -1373,8 +1373,11 @@ static struct camll_fiber *camll_new_fiber(void)
     f->stack_limit = (uintptr_t)stack + CAMLL_STACK_RESERVE;
   }
   f->id = atomic_fetch_add(&camll_fiber_id, 1);
-  top = f->stack + f->stack_size - 2 * sizeof(void *)
-        - CAMLL_SAVED_REGS * sizeof(void *);
+  /* Stacks starting at different offsets in their page: on some
+     processors, the accesses to the stack of the fiber left and of the
+     fiber resumed would alias otherwise */
+  top = f->stack + f->stack_size - ((f->id * 1344) & 4032)
+        - 2 * sizeof(void *) - CAMLL_SAVED_REGS * sizeof(void *);
   memset(top, 0, CAMLL_SAVED_REGS * sizeof(void *));
   f->saved_sp = top;
   f->last_sp = NULL;
