@@ -91,12 +91,13 @@ jobs of the code generation. Tests: `tools/llvm_of_ocaml_tests.sh`.
   runtime expects. Unknown calls go through `camll_applyN`, which checks the
   arity, and makes partial applications or over-applications.
 
-- **Effect handlers**: each fiber has a native stack of its own. Switching
-  fibers (`camll_swap`) saves the callee-saved registers and the stack
-  pointer, and restores those of the other fiber, which gets the closure to
-  call and its arguments (a handler, or the function resuming the
-  continuation); the generated code makes the call, as a tail call where
-  the primitive is in tail position.
+- **Effect handlers**: each fiber has a native stack of its own.
+  `camll_perform`, `camll_reperform` and `camll_resume` (tail calls in tail
+  position) save the callee-saved registers and the stack pointer, restore
+  those of the other fiber, and jump to the closure to call there (a
+  handler, or the function resuming the continuation), as if it was called
+  where that fiber was left, as `ocamlopt` does: calls and returns stay
+  paired, as the processor predicts them.
 
 - **Stacks**: the program runs on a stack of the size of the stacks of
   OCaml 5 (`OCAMLRUNPARAM=l`). Blocks which make calls compare the stack
