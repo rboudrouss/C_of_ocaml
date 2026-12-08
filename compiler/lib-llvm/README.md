@@ -26,6 +26,28 @@ given with `-cclib` (`-cclib -lgmp` for zarith). `--opt 3` optimizes the
 intermediate code more, `-O N` sets the level of LLVM, `-j N` the parallel
 jobs of the code generation. Tests: `tools/llvm_of_ocaml_tests.sh`.
 
+## Targets
+
+On x86-64, the runtime finds the frames of the generated code from the
+layout of its frames, and switches fibers in assembly code. Elsewhere, or
+with `--portable`, it finds them with the unwind tables (`_Unwind_Backtrace`,
+the layout of each frame learned once from them), switches fibers with
+`camll_swap` (x86-64, AArch64) or `swapcontext`, and the generated code
+reaches the thread-local variables through functions which do not keep
+their addresses across calls (a fiber may be resumed by another thread).
+
+`--target TRIPLE --sysroot DIR --target-lib DIR` compiles for another
+target, with the runtime of OCaml compiled for it (`caml/`, `libcamlrun.a`,
+the stub libraries, `Makefile.config`: `./configure --host=TRIPLE
+CC="clang --target=TRIPLE --sysroot=DIR" --disable-native-compiler`, then
+`make runtime/libcamlrun.a`). The tests run on another target with `RUN`
+(an emulator) and `TARGET_LIB` (see `tools/llvm_of_ocaml_tests.sh`).
+
+LLVM supports the statepoints and the guaranteed tail calls the generated
+code needs on x86-64, i686, AArch64 and LoongArch64 (not on ARM, RISC-V,
+PowerPC, MIPS, SystemZ, WebAssembly as of LLVM 23). Tested: x86-64, AArch64
+(qemu).
+
 ## Modules
 
 - `ll_ir.ml`: the text of LLVM IR, the representations of the values, a
