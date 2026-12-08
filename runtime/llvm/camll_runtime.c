@@ -53,6 +53,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <link.h>
 #include <caml/version.h>
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
@@ -2306,6 +2307,28 @@ static void camll_run_program(void *arg)
     caml_fatal_uncaught_exception(Extract_exception(res));
 }
 
+/* The segment of the executable holding the code */
+struct camll_segment {
+  uintptr_t addr, start, end;
+};
+
+static int camll_find_text(struct dl_phdr_info *info, size_t size, void *data)
+{
+  struct camll_segment *seg = data;
+  (void)size;
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    uintptr_t start = info->dlpi_addr + ph->p_vaddr;
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) && seg->addr >= start
+        && seg->addr < start + ph->p_memsz) {
+      seg->start = start;
+      seg->end = start + ph->p_memsz;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void camll_main(char **argv)
 {
   char_os *exe_name, *proc_self_exe;
@@ -2328,8 +2351,11 @@ void camll_main(char **argv)
   /* The code, for the code pointers of the closures marshaled with
      [Marshal.Closures] */
   {
-    extern char __executable_start[], etext[];
-    caml_register_code_fragment(__executable_start, etext, DIGEST_LATER, NULL);
+    struct camll_segment seg = {(uintptr_t)camll_main, 0, 0};
+    dl_iterate_phdr(camll_find_text, &seg);
+    if (seg.end != 0)
+      caml_register_code_fragment((char *)seg.start, (char *)seg.end,
+                                  DIGEST_LATER, NULL);
   }
   camll_init_roots();
   caml_register_generational_global_root(&caml_global_data);
