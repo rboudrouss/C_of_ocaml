@@ -1270,7 +1270,7 @@ and compile infos pc state (instrs : instr list) =
       pc < infos.limit
       &&
       match (get_instr_exn infos.code pc).Instr.code with
-      | RAISE | RERAISE -> true
+      | RAISE -> true
       | _ -> false
     in
     let push_event position source event instrs =

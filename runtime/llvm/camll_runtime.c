@@ -2925,6 +2925,7 @@ void caml_free_backtrace_buffer(backtrace_slot *backtrace_buffer)
 
 static void camll_backtrace_add(const struct camll_location *loc)
 {
+  if (loc == NULL) return;
   if (Caml_state->backtrace_buffer == NULL &&
       caml_alloc_backtrace_buffer() == -1)
     return;

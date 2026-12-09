@@ -277,10 +277,15 @@ let backtrace ctx kind =
           let l = Ll_data.location ctx.p.out pi ~fun_name ~is_raise:false in
           emitf ctx.b "call void @camll_bt_call(ptr @%s) %s" l leaf
       | `Raise (exn, reraise) ->
-          let l = Ll_data.location ctx.p.out pi ~fun_name ~is_raise:true in
+          (* The implicit re-raises of the handlers have no location *)
+          let l =
+            if reraise
+            then "null"
+            else "@" ^ Ll_data.location ctx.p.out pi ~fun_name ~is_raise:true
+          in
           emitf
             ctx.b
-            "call void @camll_bt_raise(ptr addrspace(1) %s, ptr @%s, i32 %d) %s"
+            "call void @camll_bt_raise(ptr addrspace(1) %s, ptr %s, i32 %d) %s"
             exn
             l
             (if reraise then 1 else 0)
