@@ -45,7 +45,12 @@ let args_text l = String.concat ~sep:", " (List.map l ~f:(fun (t, v) -> t ^ " " 
 (* A call of a C function returning a value; [gc]: it may trigger a GC *)
 let c_call ctx ~gc name args =
   if gc then record_sp ctx;
-  ins ctx.b "call ptr addrspace(1) @%s(%s)%s" name (args_text args) (if gc then "" else " " ^ leaf)
+  ins
+    ctx.b
+    "call ptr addrspace(1) @%s(%s)%s"
+    name
+    (args_text args)
+    (if gc then call_site ctx else " " ^ leaf)
 
 let vals l = List.map l ~f:(fun v -> vt, v)
 

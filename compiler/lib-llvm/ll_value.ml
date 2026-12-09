@@ -242,14 +242,36 @@ let raise_exn ctx traps exn =
 
 (* Backtraces: an exception is raised, or goes through a call, at the last
    debug event *)
+let fun_name ctx =
+  match ctx.fn with
+  | Some f -> Var.get_name f
+  | None -> None
+
+let call_position ctx =
+  match ctx.call_position with
+  | Some pi as p when Parse_bytecode.Debug.is_after pi -> p
+  | _ -> ctx.position
+
+(* The location of a call, which may trigger a GC, in its record of the
+   stack maps, for [Printexc.get_callstack]: LLVM puts the locations of the
+   calls inlined after it *)
+let call_site ctx =
+  match call_position ctx with
+  | Some pi when ctx.p.debug_info ->
+      Printf.sprintf
+        " [ \"deopt\"(i32 %d) ]"
+        (Ll_data.location_id ctx.p.out pi ~fun_name:(fun_name ctx))
+  | _ -> ""
+
 let backtrace ctx kind =
-  match ctx.position with
+  let position =
+    match kind with
+    | `Call -> call_position ctx
+    | `Raise _ -> ctx.position
+  in
+  match position with
   | Some pi when ctx.p.debug_info -> (
-      let fun_name =
-        match ctx.fn with
-        | Some f -> Var.get_name f
-        | None -> None
-      in
+      let fun_name = fun_name ctx in
       match kind with
       | `Call ->
           let l = Ll_data.location ctx.p.out pi ~fun_name ~is_raise:false in
@@ -266,7 +288,7 @@ let backtrace ctx kind =
   | Some _ | None -> ()
 
 (* Check whether [r] is an exception result, and raise it then *)
-let check_exn ctx traps r =
+let check_exn ?(tail = false) ctx traps r =
   if List.is_empty traps then ctx.raises_self <- true;
   let ri = to_int ctx.b r in
   let c = ins ctx.b "icmp eq iW %s, 2" (ins ctx.b "and iW %s, 3" ri) in
@@ -274,7 +296,8 @@ let check_exn ctx traps r =
   let n = fresh_label ctx.b "N" in
   emitf ctx.b "br i1 %s, label %%%s, label %%%s, %s" c x n unlikely;
   switch_to ctx.b x;
-  backtrace ctx `Call;
+  (* The frame of a tail call is not in the backtraces *)
+  if not tail then backtrace ctx `Call;
   (match traps with
   | [] when repr_equal ctx.ret Val -> return_value ctx Val r
   | _ -> raise_exn ctx traps (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, iW -2" r));

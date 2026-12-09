@@ -32,6 +32,8 @@ type output =
         (** The expression (of type [vt]) of each constant emitted *)
   ; decls : string String.Hashtbl.t  (** External functions declared *)
   ; locations : string String.Hashtbl.t  (** Locations of backtraces, by contents *)
+  ; location_ids : int String.Hashtbl.t  (** Indices in [camll_locations] *)
+  ; mutable location_list : string list  (** Reversed *)
   ; mutable count : int
   }
 
@@ -41,6 +43,8 @@ let create () =
   ; constants = Int.Hashtbl.create 1024
   ; decls = String.Hashtbl.create 256
   ; locations = String.Hashtbl.create 256
+  ; location_ids = String.Hashtbl.create 256
+  ; location_list = []
   ; count = 0
   }
 
@@ -216,20 +220,63 @@ let constant_repr out c r =
 
 (* The location of a raise or of a call, for the backtraces: a [struct
    camll_location] of the runtime *)
-let location out (pi : Parse_info.t) ~fun_name ~is_raise =
+let rec location out (pi : Parse_info.t) ~fun_name ~is_raise =
+  match Parse_bytecode.Debug.event_chain pi with
+  | pi :: (_ :: _ as call_sites) ->
+      let next = location_chain out call_sites ~fun_name in
+      event_location out pi ~fun_name ~is_raise ~next
+  | _ -> event_location out pi ~fun_name ~is_raise ~next:None
+
+and location_chain out l ~fun_name =
+  match l with
+  | [] -> None
+  | pi :: r ->
+      let next = location_chain out r ~fun_name in
+      Some (event_location out pi ~fun_name ~is_raise:false ~next)
+
+and event_location out (pi : Parse_info.t) ~fun_name ~is_raise ~next =
   let file =
     match pi.name, pi.src with
     | Some n, _ | None, Some n -> n
     | None, None -> "_none_"
   in
-  (* As in native code: the module, then the function *)
-  let defname =
-    let m = String.capitalize_ascii (Filename.remove_extension (Filename.basename file)) in
-    match fun_name with
-    | Some f -> m ^ "." ^ f
-    | None -> m
+  (* As the bytecode runtime: the enclosing definition and the location of
+     the debug event *)
+  let defname, start_lnum, end_lnum, start_chr, end_chr, end_offset =
+    match Parse_bytecode.Debug.event pi with
+    | Some (defname, s, e) ->
+        ( defname
+        , s.pos_lnum
+        , e.pos_lnum
+        , s.pos_cnum - s.pos_bol
+        , e.pos_cnum - e.pos_bol
+        , e.pos_cnum - s.pos_bol )
+    | None ->
+        let m =
+          String.capitalize_ascii (Filename.remove_extension (Filename.basename file))
+        in
+        ( (match fun_name with
+          | Some f -> m ^ "." ^ f
+          | None -> m)
+        , pi.line
+        , pi.line
+        , pi.col
+        , pi.col
+        , pi.col )
   in
-  let key = Printf.sprintf "%s\000%s\000%d\000%d\000%b" file defname pi.line pi.col is_raise in
+  let key =
+    Printf.sprintf
+      "%s\000%s\000%d\000%d\000%d\000%d\000%d\000%b\000%s"
+      file
+      defname
+      start_lnum
+      end_lnum
+      start_chr
+      end_chr
+      end_offset
+      is_raise
+      (Option.value ~default:"" next)
+  in
   match String.Hashtbl.find_opt out.locations key with
   | Some name -> name
   | None ->
@@ -249,13 +296,38 @@ let location out (pi : Parse_info.t) ~fun_name ~is_raise =
       let f = str file and d = str defname in
       Printf.bprintf
         out.data
-        "@%s = internal constant { ptr, ptr, i32, i32, i32, i32 } { ptr @%s, ptr @%s, i32 %d, i32 %d, i32 %d, i32 %d }\n"
+        "@%s = internal constant { ptr, ptr, i32, i32, i32, i32, i32, i32, ptr } { ptr @%s, \
+         ptr @%s, i32 %d, i32 %d, i32 %d, i32 %d, i32 %d, i32 %d, ptr %s }\n"
         name
         f
         d
-        pi.line
-        pi.col
-        pi.col
-        (if is_raise then 1 else 0);
+        start_lnum
+        end_lnum
+        start_chr
+        end_chr
+        end_offset
+        (if is_raise then 1 else 0)
+        (match next with
+        | Some n -> "@" ^ n
+        | None -> "null");
       String.Hashtbl.add out.locations key name;
       name
+
+(* The index of a location in the table [camll_locations], the location of
+   a call in the stack maps (see [Ll_value.call_site]) *)
+let location_id out pi ~fun_name =
+  let name = location out pi ~fun_name ~is_raise:false in
+  match String.Hashtbl.find_opt out.location_ids name with
+  | Some i -> i
+  | None ->
+      let i = String.Hashtbl.length out.location_ids in
+      String.Hashtbl.add out.location_ids name i;
+      out.location_list <- name :: out.location_list;
+      i
+
+let locations_table out =
+  let l = List.rev out.location_list in
+  Printf.sprintf
+    "@camll_locations = constant [%d x ptr] [%s]\n"
+    (List.length l)
+    (String.concat ~sep:", " (List.map l ~f:(fun n -> "ptr @" ^ n)))

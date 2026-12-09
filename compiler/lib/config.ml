@@ -146,6 +146,8 @@ module Flag = struct
   let apply_fusion = o ~name:"apply-fusion" ~default:true
 
   let native_backend_type = o ~name:"native-backend-type" ~default:false
+
+  let native_backtraces = o ~name:"native-backtraces" ~default:false
 end
 
 module Param = struct

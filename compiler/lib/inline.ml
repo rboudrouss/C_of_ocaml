@@ -627,6 +627,41 @@ let rewrite_inlined_function p rem branch x params cont args ~inlined =
   in
   body, (Branch (fresh_addr, args), { p with blocks; free_pc })
 
+(* The events of the code of a function inlined, for the backtraces *)
+let locate_inlined_code p pc ~call_site ~tail =
+  match call_site with
+  | Some call_site when Config.Flag.native_backtraces () ->
+      Code.traverse
+        { fold = Code.fold_children }
+        (fun pc p ->
+          let block = Addr.Map.find pc p.blocks in
+          let body =
+            List.map block.body ~f:(fun i ->
+                match i with
+                | Event pi -> Event (Parse_bytecode.Debug.inlined_at ~call_site ~tail pi)
+                | _ -> i)
+          in
+          { p with blocks = Addr.Map.add pc { block with body } p.blocks })
+        pc
+        p.blocks
+        p
+  | _ -> p
+
+let is_event i =
+  match i with
+  | Event _ -> true
+  | _ -> false
+
+(* The body of a block, with the last event before each instruction *)
+let with_call_sites body =
+  let _, l =
+    List.fold_left body ~init:(None, []) ~f:(fun (pos, acc) i ->
+        match i with
+        | Event pi -> Some pi, (i, pos) :: acc
+        | _ -> pos, (i, pos) :: acc)
+  in
+  List.rev l
+
 let rec inline_recursively ~context ~info p params (pc, _) args =
   let relevant_args = relevant_arguments ~context info args in
   if Var.Map.is_empty relevant_args
@@ -650,7 +685,7 @@ let rec inline_recursively ~context ~info p params (pc, _) args =
           let block = Addr.Map.find pc p.blocks in
           let body, (branch, p) =
             List.fold_right
-              ~f:(fun i (rem, state) ->
+              ~f:(fun (i, call_site) (rem, state) ->
                 match i with
                 | Let (x, Apply { f = param; args; _ }) when Var.Map.mem param subst -> (
                     (* The [exact] field might not be accurate since it
@@ -662,14 +697,14 @@ let rec inline_recursively ~context ~info p params (pc, _) args =
                        this call. In particular, this function is
                        applied only once. *)
                     let f = Var.Map.find param subst in
-                    match inline_function ~context x f args rem state with
+                    match inline_function ~context ~call_site x f args rem state with
                     | Some res ->
                         inlined := Var.Set.add param !inlined;
                         res
                     | None -> i :: rem, state)
                 | _ -> i :: rem, state)
               ~init:([], (block.branch, p))
-              block.body
+              (with_call_sites block.body)
           in
           { p with blocks = Addr.Map.add pc { block with body; branch } p.blocks })
         pc
@@ -678,7 +713,7 @@ let rec inline_recursively ~context ~info p params (pc, _) args =
     in
     p, !inlined
 
-and inline_function ~context x f args rem state =
+and inline_function ~context ~call_site x f args rem state =
   let info = Var.Map.find f context.env in
   let { params; cont; _ } = info in
   trace_inlining ~context info x args;
@@ -702,6 +737,12 @@ and inline_function ~context x f args rem state =
         p, params, cont
       else p, params, cont
     in
+    let tail =
+      match List.filter rem ~f:(fun i -> not (is_event i)), branch with
+      | [], Return y -> Var.equal x y
+      | _ -> false
+    in
+    let p = locate_inlined_code p (fst cont) ~call_site ~tail in
     let p, inlined = inline_recursively ~context ~info p params cont args in
     Some (rewrite_inlined_function p rem branch x params cont args ~inlined))
   else None
@@ -709,15 +750,15 @@ and inline_function ~context x f args rem state =
 let inline_in_block ~context pc block p =
   let body, (branch, p) =
     List.fold_right
-      ~f:(fun i (rem, state) ->
+      ~f:(fun (i, call_site) (rem, state) ->
         match i with
         | Let (x, Apply { f; args; exact = true; _ }) when Var.Map.mem f context.env -> (
-            match inline_function ~context x f args rem state with
+            match inline_function ~context ~call_site x f args rem state with
             | Some res -> res
             | None -> i :: rem, state)
         | _ -> i :: rem, state)
       ~init:([], (block.branch, p))
-      block.body
+      (with_call_sites block.body)
   in
   { p with blocks = Addr.Map.add pc { block with body; branch } p.blocks }
 

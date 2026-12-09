@@ -28,6 +28,20 @@ module Debug : sig
   val default_summary : summary
 
   val paths : summary -> units:StringSet.t -> StringSet.t
+
+  (** The enclosing definition and the location of the debug event of a
+      location of the code *)
+  val event : Parse_info.t -> (string * Lexing.position * Lexing.position) option
+
+  (** A location of the code of a function inlined at a call (a tail call
+      if [tail]) *)
+  val inlined_at : call_site:Parse_info.t -> tail:bool -> Parse_info.t -> Parse_info.t
+
+  (** The locations of an event and of the calls it was inlined in *)
+  val event_chain : Parse_info.t -> Parse_info.t list
+
+  (** The location of the end of the code of an event (after a call) *)
+  val is_after : Parse_info.t -> bool
 end
 
 type one =

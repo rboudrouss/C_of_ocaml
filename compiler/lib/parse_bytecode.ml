@@ -61,6 +61,14 @@ module Debug : sig
     -> event:Instruct.debug_event
     -> Parse_info.t
 
+  val event : Parse_info.t -> (string * Lexing.position * Lexing.position) option
+
+  val inlined_at : call_site:Parse_info.t -> tail:bool -> Parse_info.t -> Parse_info.t
+
+  val event_chain : Parse_info.t -> Parse_info.t list
+
+  val is_after : Parse_info.t -> bool
+
   val read_event :
        paths:string list
     -> crcs:string option String.Hashtbl.t
@@ -320,13 +328,78 @@ end = struct
       List.filter_map (Int.Hashtbl.find_all events_by_pc pc) ~f:(fun { event; source } ->
           if dummy_location event.ev_loc then None else Some (source, event))
 
+  (* The events by location, the location being the one given to the
+     code (or another at the same position) *)
+  module Events = Hashtbl.Make (struct
+    type t = Parse_info.t
+
+    let equal = phys_equal
+
+    let hash = Hashtbl.hash
+  end)
+
+  module Positions = Hashtbl.Make (struct
+    type t = string * int * int
+
+    let equal (f, l, c) (f', l', c') = String.equal f f' && l = l' && c = c'
+
+    let hash = Hashtbl.hash
+  end)
+
+  let events = Events.create 1024
+
+  let after = Events.create 1024
+
+  let positions = Positions.create 1024
+
   let event_location ~position ~source ~event =
     let pos =
       match position with
       | After -> event.ev_loc.Location.loc_end
       | Before -> event.ev_loc.Location.loc_start
     in
-    Parse_info.t_of_position ~src:source pos
+    let pi = Parse_info.t_of_position ~src:source pos in
+    let e = event.ev_defname, event.ev_loc.loc_start, event.ev_loc.loc_end in
+    Events.add events pi e;
+    (match position with
+    | After -> Events.add after pi ()
+    | Before -> ());
+    let key = pos.pos_fname, pi.line, pi.col in
+    if not (Positions.mem positions key) then Positions.add positions key e;
+    pi
+
+  let event (pi : Parse_info.t) =
+    match Events.find_opt events pi, pi.name with
+    | (Some _ as e), _ -> e
+    | None, Some name -> Positions.find_opt positions (name, pi.line, pi.col)
+    | None, None -> None
+
+  (* The locations of the code of the functions inlined, with the location
+     of their call *)
+  let inlined = Events.create 1024
+
+  let inlined_at ~call_site ~tail pi =
+    let pi' = { pi with Parse_info.line = pi.Parse_info.line } in
+    Events.add inlined pi' (pi, call_site, tail);
+    pi'
+
+  let rec is_after pi =
+    Events.mem after pi
+    ||
+    match Events.find_opt inlined pi with
+    | Some (pi, _, _) -> is_after pi
+    | None -> false
+
+  (* The frame of a tail call is the one of the caller of its caller *)
+  let rec event_chain pi =
+    match Events.find_opt inlined pi with
+    | Some (pi, call_site, tail) -> (
+        event_chain pi
+        @
+        match event_chain call_site with
+        | _ :: r when tail -> r
+        | l -> l)
+    | None -> [ pi ]
 
   let find_loc t ~position pc =
     match find_locs t pc with
@@ -1193,6 +1266,13 @@ and compile infos pc state (instrs : instr list) =
         Format.eprintf "@@@@ %s @@@@@." s);
 
   let instrs =
+    let raise_at pc =
+      pc < infos.limit
+      &&
+      match (get_instr_exn infos.code pc).Instr.code with
+      | RAISE | RERAISE -> true
+      | _ -> false
+    in
     let push_event position source event instrs =
       match instrs with
       | Event _ :: instrs | instrs ->
@@ -1203,6 +1283,9 @@ and compile infos pc state (instrs : instr list) =
       ~init:instrs
       ~f:(fun instrs (source, event) ->
         match event, instrs with
+        | { Instruct.ev_kind = Event_after _; _ }, _
+          when Config.Flag.native_backtraces () && raise_at pc ->
+            push_event After source event instrs
         | { Instruct.ev_kind = Event_pseudo; ev_info = Event_other; _ }, _ ->
             (* Ignore allocation events (not very interesting) *)
             if debug_parser () then Format.eprintf "Ignored allocation event@.";

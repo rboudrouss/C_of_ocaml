@@ -157,7 +157,12 @@ let returned_closure_call ctx traps name fn args ~tail =
   let b = ctx.b in
   record_sp ctx;
   let h =
-    ins b "call ptr addrspace(1) @%s(%s)" fn (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+    ins
+      b
+      "call ptr addrspace(1) @%s(%s)%s"
+      fn
+      (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+      (call_site ctx)
   in
   check_exn ctx traps h;
   let msg i = ins b "load ptr addrspace(1), ptr %s" (ins b "getelementptr inbounds [3 x ptr addrspace(1)], ptr %s, iW 0, iW %d" (tls b "camll_msg") i) in
@@ -235,7 +240,7 @@ let effect_call ctx traps name args ~tail =
       emitf b "ret %s %s" vt r;
       None)
     else
-      let r = ins b "call %s" text in
+      let r = ins b "call %s%s" text (call_site ctx) in
       check_exn ctx traps r;
       Some r
 
@@ -291,7 +296,7 @@ let translate_instr ctx traps i =
           | Known g when List.is_empty traps -> ctx.callees <- Var.Set.add g ctx.callees
           | Known _ | Unknown -> ());
           let ret, raises, call = apply ctx x ~f ~args ~exact in
-          let r = ins ctx.b "call %s" call in
+          let r = ins ctx.b "call %s%s" call (call_site ctx) in
           if raises && repr_equal ret Val then check_exn ctx traps r;
           define ctx x ret r
       | Block _ when Var.Hashtbl.mem ctx.p.statics x -> ()
@@ -357,6 +362,17 @@ let translate_instr ctx traps i =
         yv
         leaf
   | Event pi -> ctx.position <- Some pi
+
+let rec translate_instrs ctx traps l =
+  match l with
+  | [] -> ctx.call_position <- None
+  | i :: r ->
+      ctx.call_position <-
+        (match r with
+        | Event pi :: _ -> Some pi
+        | _ -> None);
+      translate_instr ctx traps i;
+      translate_instrs ctx traps r
 
 let translate_last ctx pc traps last =
   match last with
@@ -445,12 +461,12 @@ let translate_block ctx pc =
   | Let (x, Prim (Extern (name, _), args)) :: rem, Return y
     when ctx.tailcc && List.is_empty traps && Var.equal x y && is_effect_primitive name
          && repr_equal ctx.ret Val ->
-      List.iter (List.rev rem) ~f:(fun i -> translate_instr ctx traps i);
+      translate_instrs ctx traps (List.rev rem);
       ignore (effect_call ctx traps name args ~tail:true)
   | _ ->
   match tail_call ctx block traps with
   | Some (body, x, f, args, exact) -> (
-      List.iter body ~f:(fun i -> translate_instr ctx traps i);
+      translate_instrs ctx traps body;
       (match callee ctx x ~f ~exact with
       | Known g -> ctx.callees <- Var.Set.add g ctx.callees
       | Unknown -> ctx.raises_self <- true);
@@ -461,10 +477,10 @@ let translate_block ctx pc =
         emitf ctx.b "ret %s %s" (lltype ret) r)
       else
         let r = ins ctx.b "call %s" call in
-        if raises && repr_equal ret Val then check_exn ctx traps r;
+        if raises && repr_equal ret Val then check_exn ~tail:true ctx traps r;
         return_value ctx ctx.ret (convert ctx ~from:ret ~into:ctx.ret r))
   | None ->
-      List.iter block.body ~f:(fun i -> translate_instr ctx traps i);
+      translate_instrs ctx traps block.body;
       translate_last ctx pc traps block.branch
 
 (* The blocks of a function, in an order where each block comes after its
@@ -524,6 +540,7 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
     ; loop_headers = Addr.Hashtbl.create 4
     ; phis = String.Hashtbl.create 16
     ; position = None
+    ; call_position = None
     ; raises_self = false
     ; callees = Var.Set.empty
     }

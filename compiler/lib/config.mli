@@ -111,6 +111,11 @@ module Flag : sig
   (** [Sys.backend_type] is [Native] (native code through the runtime of
       OCaml) *)
 
+  val native_backtraces : unit -> bool
+  (** The debug events of the raises are kept, and the code of the
+      functions inlined keeps the location of their calls (for backtraces
+      as those of the bytecode) *)
+
   val enable : string -> unit
 
   val disable : string -> unit

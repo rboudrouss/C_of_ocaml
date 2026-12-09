@@ -250,6 +250,20 @@ struct camll_layout {
   int state; /* 0: not learned yet, 1: learned, -1: unknown */
 };
 
+/* The location of a raise or of a call, for the backtraces; the calls
+   inlined by LLVM are followed by the calls they were inlined in */
+struct camll_location {
+  const char *filename;
+  const char *defname;
+  int start_lnum, end_lnum, start_chr, end_chr, end_offset;
+  int is_raise;
+  const struct camll_location *next;
+};
+
+/* The locations of the calls, by their indices in the stack maps */
+extern const struct camll_location *const camll_locations[]
+  __attribute__((weak));
+
 struct camll_frame {
   uintptr_t ra;
   uint32_t stack_size;
@@ -257,6 +271,7 @@ struct camll_frame {
   uint16_t nderived; /* Pairs (base, derived pointer) */
   int32_t *ofs;      /* [nslots] offsets, then [nderived] pairs */
   struct camll_layout *layout;
+  const struct camll_location *loc; /* Of the call ([NULL]: unknown) */
 };
 
 static struct camll_frame *camll_frames = NULL;
@@ -324,6 +339,20 @@ static int32_t camll_location_offset(const struct camll_stackmap_location *l,
   return l->offset;
 }
 
+/* The locations [l], followed by [next] */
+static const struct camll_location *
+camll_chain_locations(const struct camll_location *l,
+                      const struct camll_location *next)
+{
+  struct camll_location *c;
+  if (next == NULL) return l;
+  c = malloc(sizeof(struct camll_location));
+  if (c == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
+  *c = *l;
+  c->next = l->next == NULL ? next : camll_chain_locations(l->next, next);
+  return c;
+}
+
 static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
                             struct camll_layout *layout,
                             const struct camll_stackmap_location *locs, int n)
@@ -377,6 +406,15 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
   }
   if (stack_size > UINT32_MAX)
     caml_fatal_error("llvm_of_ocaml: dynamic frame size");
+  /* The locations of the call: those of the calls it was inlined in
+     first */
+  camll_frames[i].loc = NULL;
+  for (int j = 3; j < first && camll_locations != NULL; j++) {
+    if (locs[j].kind != CAMLL_LOC_CONSTANT) break;
+    camll_frames[i].loc =
+      camll_chain_locations(camll_locations[locs[j].offset],
+                            camll_frames[i].loc);
+  }
   camll_frames[i].ra = ra;
   camll_frames[i].stack_size = stack_size;
   camll_frames[i].nslots = nslots;
@@ -996,13 +1034,6 @@ value camll_domain_spawn(value callback, value term_sync)
 /* Exceptions */
 
 /* Backtraces: the locations of raises and calls */
-struct camll_location {
-  const char *filename;
-  const char *defname;
-  int line, start_chr, end_chr;
-  int is_raise;
-};
-
 /* Call [f], turning an exception it raises with longjmp into an
    exception result. The links of the segments of the stack are those of
    the caller. */
@@ -2897,9 +2928,11 @@ static void camll_backtrace_add(const struct camll_location *loc)
   if (Caml_state->backtrace_buffer == NULL &&
       caml_alloc_backtrace_buffer() == -1)
     return;
-  if (Caml_state->backtrace_pos >= BACKTRACE_BUFFER_SIZE) return;
-  Caml_state->backtrace_buffer[Caml_state->backtrace_pos++] =
-      (backtrace_slot)loc;
+  for (; loc != NULL; loc = loc->next) {
+    if (Caml_state->backtrace_pos >= BACKTRACE_BUFFER_SIZE) return;
+    Caml_state->backtrace_buffer[Caml_state->backtrace_pos++] =
+        (backtrace_slot)loc;
+  }
 }
 
 void camll_backtrace_raise(value exn, const struct camll_location *loc,
@@ -2938,6 +2971,7 @@ debuginfo caml_debuginfo_extract(backtrace_slot slot)
   return (debuginfo)slot;
 }
 
+/* Each location of a chain is a slot of its own, as in the bytecode */
 debuginfo caml_debuginfo_next(debuginfo dbg)
 {
   (void)dbg;
@@ -2953,36 +2987,119 @@ void caml_debuginfo_location(debuginfo dbg, struct caml_loc_info *li)
   li->loc_defname = (char *)loc->defname;
   li->loc_is_inlined = 0;
 #if CAMLL_OCAML_AT_LEAST(5, 2)
-  li->loc_start_lnum = li->loc_end_lnum = loc->line;
+  li->loc_start_lnum = loc->start_lnum;
+  li->loc_end_lnum = loc->end_lnum;
   li->loc_start_chr = loc->start_chr;
   li->loc_end_chr = loc->end_chr;
-  li->loc_end_offset = loc->end_chr;
+  li->loc_end_offset = loc->end_offset;
 #else
-  li->loc_lnum = loc->line;
+  li->loc_lnum = loc->start_lnum;
   li->loc_startchr = loc->start_chr;
-  li->loc_endchr = loc->end_chr;
+  li->loc_endchr = loc->end_offset;
 #endif
 }
 
-/* The stack of compiled code cannot be walked: no current call stack */
+/* The call stack: the locations of the calls of the frames of the fiber
+   [fb] and of its parents, at most [max], stored in [buf] unless [NULL] */
+#ifdef CAMLL_PORTABLE
+struct camll_callstack {
+  size_t n, max;
+  backtrace_slot *buf;
+};
+
+static _Unwind_Reason_Code camll_callstack_frame(struct _Unwind_Context *ctx,
+                                                 void *data)
+{
+  struct camll_callstack *c = data;
+  struct camll_frame *f = camll_find_frame(_Unwind_GetIP(ctx));
+  for (const struct camll_location *l = f == NULL ? NULL : f->loc; l != NULL;
+       l = l->next) {
+    if (c->n >= c->max) return _URC_END_OF_STACK;
+    if (c->buf != NULL) c->buf[c->n] = (backtrace_slot)l;
+    c->n++;
+  }
+  return _URC_NO_REASON;
+}
+
+/* The frames of the running fiber only */
+static size_t CAMLL_NOINLINE camll_callstack(struct camll_fiber *fb, size_t max,
+                                             backtrace_slot *buf)
+{
+  struct camll_callstack c = {0, max, buf};
+  if (fb == camll_running) _Unwind_Backtrace(camll_callstack_frame, &c);
+  return c.n;
+}
+#else
+static size_t camll_callstack(struct camll_fiber *fb, size_t max,
+                              backtrace_slot *buf)
+{
+  size_t n = 0;
+  for (; fb != NULL; fb = fb->parent) {
+    char *sp = fb->last_sp;
+    struct camll_link *links = fb->links;
+    while (1) {
+      while (sp != NULL) {
+        struct camll_frame *f =
+          camll_find_frame(*(uintptr_t *)(sp - sizeof(void *)));
+        if (f == NULL) break;
+        for (const struct camll_location *l = f->loc; l != NULL; l = l->next) {
+          if (n >= max) return n;
+          if (buf != NULL) buf[n] = (backtrace_slot)l;
+          n++;
+        }
+        sp = sp + f->stack_size + sizeof(void *);
+      }
+      if (links == NULL) break;
+      sp = links->sp;
+      links = links->prev;
+    }
+  }
+  return n;
+}
+#endif
+
+static value camll_callstack_value(struct camll_fiber *fb, value max_frames)
+{
+  CAMLparam1(max_frames);
+  CAMLlocal1(trace);
+  intnat max = Long_val(max_frames);
+  size_t n = camll_callstack(fb, max < 0 ? 0 : max, NULL);
+  backtrace_slot *buf = caml_stat_alloc_noexc((n + 1) * sizeof(backtrace_slot));
+  if (buf == NULL) caml_raise_out_of_memory();
+  n = camll_callstack(fb, n, buf);
+  trace = caml_alloc(n, 0);
+  for (size_t i = 0; i < n; i++) Field(trace, i) = Val_backtrace_slot(buf[i]);
+  caml_stat_free(buf);
+  CAMLreturn(trace);
+}
+
 #if OCAML_VERSION_MAJOR >= 5
 size_t caml_get_callstack(size_t max_slots, backtrace_slot **buffer_p,
                           size_t *alloc_size_p, ptrdiff_t alloc_idx)
 {
-  (void)max_slots; (void)buffer_p; (void)alloc_size_p; (void)alloc_idx;
-  return 0;
+  size_t n;
+  (void)alloc_idx;
+  n = camll_callstack(camll_running, max_slots, NULL);
+  if (*alloc_size_p < n) {
+    backtrace_slot *b =
+      caml_stat_resize_noexc(*buffer_p, n * sizeof(backtrace_slot));
+    if (b == NULL) return 0;
+    *buffer_p = b;
+    *alloc_size_p = n;
+  }
+  return camll_callstack(camll_running, n, *buffer_p);
 }
 
 CAMLprim value caml_get_current_callstack(value max_frames)
 {
-  (void)max_frames;
-  return Atom(0);
+  return camll_callstack_value(camll_running, max_frames);
 }
 
 CAMLprim value caml_get_continuation_callstack(value cont, value max_frames)
 {
-  (void)cont; (void)max_frames;
-  return Atom(0);
+  struct camll_fiber *fb = Ptr_val(Field(cont, 0));
+  if (fb == NULL) caml_raise_continuation_already_resumed();
+  return camll_callstack_value(fb, max_frames);
 }
 #else
 intnat caml_collect_current_callstack(value **ptrace, intnat *plen,

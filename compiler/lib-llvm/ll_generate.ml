@@ -318,6 +318,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   let tables = Buffer.create 4096 in
   Printf.bprintf tables "@camll_global_data_size = constant iW %d\n" (global_data_size p);
   Printf.bprintf tables "@camll_max_arity = constant iW %d\n" max_arity;
+  Buffer.add_string tables (Ll_data.locations_table prog.out);
   Printf.bprintf
     tables
     "@camll_pap_code = constant [%d x ptr] [ %s ]\n"

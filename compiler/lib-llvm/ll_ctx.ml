@@ -89,6 +89,9 @@ type fctx =
   ; loop_headers : unit Addr.Hashtbl.t
   ; phis : phi list String.Hashtbl.t  (** By LLVM block *)
   ; mutable position : Parse_info.t option
+  ; mutable call_position : Parse_info.t option
+        (** The event after the instruction translated, for the backtraces
+            (the location of a call is the event after it) *)
   ; mutable raises_self : bool
         (** The function may return an exception result by itself *)
   ; mutable callees : Var.Set.t
