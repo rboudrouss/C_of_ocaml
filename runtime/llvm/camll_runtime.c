@@ -1935,8 +1935,7 @@ _Thread_local int64_t camll_msg_n;
 _Thread_local value camll_msg[3];
 _Thread_local value camll_msg_fn;
 
-/* A fiber which ended, freed once left */
-static _Thread_local struct camll_fiber *camll_ended = NULL;
+static _Thread_local struct camll_fiber *camll_ended;
 
 static void camll_answer_scans(struct camll_fiber *self);
 void camll_fiber_main(void);
@@ -2125,6 +2124,54 @@ static size_t camll_fiber_stack(void)
 
 static _Thread_local struct camll_fiber *camll_free_fibers = NULL;
 static _Thread_local int camll_free_count = 0;
+
+/* A fiber which ended, freed once left (portable runtime), or at the end
+   of the next one (its stack is running when it ends) */
+static _Thread_local struct camll_fiber *camll_ended = NULL;
+
+static void camll_unmap_fiber(struct camll_fiber *f)
+{
+  munmap(f->stack, f->stack_size);
+#ifdef CAMLL_PORTABLE
+  free(f->frozen);
+#endif
+  free(f);
+}
+
+/* The fibers kept by a thread, freed when it exits (a domain is a thread,
+   which some programs start for each task) */
+static pthread_key_t camll_fibers_key;
+static pthread_once_t camll_fibers_once = PTHREAD_ONCE_INIT;
+
+static void camll_free_thread_fibers(void *unused)
+{
+  (void)unused;
+  while (camll_free_fibers != NULL) {
+    struct camll_fiber *f = camll_free_fibers;
+    camll_free_fibers = f->next_free;
+    camll_unmap_fiber(f);
+  }
+  camll_free_count = 0;
+  if (camll_ended != NULL) {
+    camll_unmap_fiber(camll_ended);
+    camll_ended = NULL;
+  }
+}
+
+static void camll_create_fibers_key(void)
+{
+  pthread_key_create(&camll_fibers_key, camll_free_thread_fibers);
+}
+
+static _Thread_local int camll_fibers_kept = 0;
+
+static inline void camll_keep_thread_fibers(void)
+{
+  if (CAMLL_LIKELY(camll_fibers_kept)) return;
+  camll_fibers_kept = 1;
+  pthread_once(&camll_fibers_once, camll_create_fibers_key);
+  pthread_setspecific(camll_fibers_key, (void *)1);
+}
 static atomic_int_fast64_t camll_fiber_id = 1;
 
 static struct camll_fiber *camll_new_fiber(void)
@@ -2202,6 +2249,7 @@ static void CAMLL_NOINLINE camll_fiber_finish(struct camll_fiber *self, value r)
     camll_msg[0] = r;
   }
   camll_msg_n = 1;
+  camll_keep_thread_fibers();
   camll_ended = self;
   camll_switch_to(self->parent);
 }
@@ -2265,16 +2313,12 @@ void caml_free_stack(struct stack_info *stack)
   }
   f->hval = f->hexn = f->heff = Val_unit;
   if (camll_free_count < CAMLL_FIBER_CACHE) {
+    camll_keep_thread_fibers();
     f->next_free = camll_free_fibers;
     camll_free_fibers = f;
     camll_free_count++;
-  } else {
-    munmap(f->stack, f->stack_size);
-#ifdef CAMLL_PORTABLE
-    free(f->frozen);
-#endif
-    free(f);
-  }
+  } else
+    camll_unmap_fiber(f);
 }
 
 /* The closure raising its argument, defined by the generated code */
@@ -2440,15 +2484,12 @@ char *camll_reperform_slow_switch(value eff, value cont, value tail,
   return camll_enter(parent);
 }
 
-/* A fiber which ended, freed at the end of the next one (this function
-   runs on the stack of the fiber which ends) */
-static _Thread_local struct camll_fiber *camll_ended = NULL;
-
 /* The end of a fiber: its parent calls the handler of its result */
 char *camll_fiber_end(value r)
 {
   struct camll_fiber *self = camll_running;
   if (camll_ended != NULL) caml_free_stack((struct stack_info *)camll_ended);
+  camll_keep_thread_fibers();
   camll_ended = self;
   if (Is_exception_result(r)) {
     camll_msg[0] = self->hexn;
