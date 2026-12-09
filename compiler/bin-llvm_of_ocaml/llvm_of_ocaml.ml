@@ -257,15 +257,22 @@ let stub_libraries ~ocaml_lib sections =
       | None -> [])
     @ ld_conf
   in
-  (* The directories of the packages of the switch *)
+  (* The directories of the packages of the switch, and their
+     subdirectories (lwt/unix...) *)
   let site = Filename.dirname ocaml_lib in
-  let packages =
-    try
-      Array.to_list (Sys.readdir site)
-      |> List.map ~f:(Filename.concat site)
-      |> List.filter ~f:(fun d -> try Sys.is_directory d with Sys_error _ -> false)
-    with Sys_error _ -> []
+  let rec subdirs depth d =
+    if depth = 0
+    then []
+    else
+      try
+        Array.to_list (Sys.readdir d)
+        |> List.sort ~cmp:String.compare
+        |> List.map ~f:(Filename.concat d)
+        |> List.filter ~f:(fun d -> try Sys.is_directory d with Sys_error _ -> false)
+        |> List.concat_map ~f:(fun d -> d :: subdirs (depth - 1) d)
+      with Sys_error _ -> []
   in
+  let packages = subdirs 3 site in
   let dirs = dirs @ List.map dirs ~f:Filename.dirname @ packages in
   match section "DLLS" sections with
   | None -> []
