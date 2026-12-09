@@ -62,7 +62,7 @@
 #ifdef CAMLL_PORTABLE
 /* The stacks of the fibers are switched by [camll_swap] where it is
    written, by [swapcontext] (much slower) elsewhere */
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__i386__)
 #define CAMLL_ASM_SWAP
 void camll_swap(char **save_sp, char *new_sp);
 typedef char *camll_context;
@@ -270,6 +270,7 @@ static inline uintptr_t camll_hash_ra(uintptr_t ra)
 static inline struct camll_frame *camll_find_frame(uintptr_t ra)
 {
   uintptr_t i = camll_hash_ra(ra) & camll_frames_mask;
+  if (ra == 0) return NULL;
   while (1) {
     struct camll_frame *f = &camll_frames[i];
     if (f->ra == ra) return f;
@@ -478,7 +479,7 @@ static void camll_scan_frame(scanning_action action, void *fdata, char *sp,
       value v = *(value *)(sp + f->ofs[i]);
       if (Is_block(v) && v != 0 && (v & 7) == 0 && Is_young(v)
           && Wosize_val(v) > Max_young_wosize)
-        fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", v, sp,
+        fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", (unsigned long)v, sp,
                 f->ofs[i], (void *)f->ra);
     }
   if (CAMLL_UNLIKELY(f->nderived > 0)) {
@@ -1784,6 +1785,38 @@ static void camll_init_context(struct camll_fiber *f, char *stack,
   memset(top, 0, 6 * sizeof(void *));
   f->context = top;
 }
+#elif defined(__i386__)
+__asm__(".text\n"
+        ".globl camll_swap\n"
+        ".type camll_swap, @function\n"
+        "camll_swap:\n"
+        "  movl 4(%esp), %eax\n"
+        "  movl 8(%esp), %edx\n"
+        "  pushl %ebp\n"
+        "  pushl %ebx\n"
+        "  pushl %esi\n"
+        "  pushl %edi\n"
+        "  movl %esp, (%eax)\n"
+        "  movl %edx, %esp\n"
+        "  popl %edi\n"
+        "  popl %esi\n"
+        "  popl %ebx\n"
+        "  popl %ebp\n"
+        "  ret\n"
+        ".size camll_swap, .-camll_swap\n");
+
+/* The first switch to the fiber returns to [camll_fiber_main], whose
+   return address is null (the end of the stack for the unwinder) */
+static void camll_init_context(struct camll_fiber *f, char *stack,
+                               size_t size)
+{
+  /* [camll_fiber_main] starts with its stack aligned as after a call */
+  char **entry = (char **)(stack + size - sizeof(void *));
+  entry[0] = NULL;
+  entry[-1] = (char *)camll_fiber_main;
+  memset(entry - 5, 0, 4 * sizeof(void *));
+  f->context = (char *)(entry - 5);
+}
 #elif defined(__aarch64__)
 __asm__(".text\n"
         ".globl camll_swap\n"
@@ -1882,9 +1915,22 @@ static value CAMLL_NOINLINE camll_take_message(void)
 
 /* The native stacks of the fibers: reserved, committed when used, with a
    guard page; those of the fibers which ended are kept for the next ones */
-#ifndef CAMLL_FIBER_STACK_SIZE
-#define CAMLL_FIBER_STACK_SIZE ((size_t)8 << 20)
-#endif
+/* The size of the stacks of the fibers: CAMLL_FIBER_STACK (in KiB), 8 MiB by
+   default, 256 KiB on 32-bit platforms (whose address space holds fewer) */
+static size_t camll_fiber_stack_size = 0;
+
+static size_t camll_fiber_stack(void)
+{
+  if (camll_fiber_stack_size == 0) {
+    const char *s = getenv("CAMLL_FIBER_STACK");
+    size_t kib = s != NULL ? strtoul(s, NULL, 10)
+                           : (sizeof(value) == 8 ? 8192 : 256);
+    if (kib < 64) kib = 64;
+    camll_fiber_stack_size = kib << 10;
+  }
+  return camll_fiber_stack_size;
+}
+#define CAMLL_FIBER_STACK_SIZE camll_fiber_stack()
 #define CAMLL_FIBER_CACHE 64
 
 static _Thread_local struct camll_fiber *camll_free_fibers = NULL;
@@ -1913,7 +1959,11 @@ static struct camll_fiber *camll_new_fiber(void)
     mprotect(stack, 4096, PROT_NONE);
     f->stack = stack;
     f->stack_size = CAMLL_FIBER_STACK_SIZE;
-    f->stack_limit = (uintptr_t)stack + CAMLL_STACK_RESERVE;
+    /* What is left of the stack below the limit, for the C code */
+    f->stack_limit =
+      (uintptr_t)stack
+      + (CAMLL_STACK_RESERVE < f->stack_size / 4 ? CAMLL_STACK_RESERVE
+                                                 : f->stack_size / 4);
 #ifdef CAMLL_PORTABLE
     /* It starts in [camll_fiber_main], where it stays once ended */
     camll_init_context(f, stack, CAMLL_FIBER_STACK_SIZE);
@@ -2243,9 +2293,16 @@ static value camll_resume_fiber(value stack, value f, value arg, value tail)
 }
 
 /* The return address in the generated code calling, for the scans of the
-   fiber while suspended */
+   fiber while suspended, and on i386 its stack pointer at the call (the
+   arguments of C functions are on the stack) */
+#if defined(__i386__)
+#define CAMLL_SUSPENDED_PC                                                  \
+  camll_running->last_pc = (uintptr_t)__builtin_return_address(0);         \
+  camll_running->last_sp = __builtin_dwarf_cfa()
+#else
 #define CAMLL_SUSPENDED_PC                                                  \
   camll_running->last_pc = (uintptr_t)__builtin_return_address(0)
+#endif
 
 value camll_resume(value stack, value f, value arg, value tail)
 {
@@ -2996,6 +3053,23 @@ __asm__(".text\n"
         "  movq %rbp, %rsp\n"
         "  popq %rbp\n"
         "  retq\n"
+        ".size camll_run_on_stack, .-camll_run_on_stack\n");
+#elif defined(__i386__)
+__asm__(".text\n"
+        ".globl camll_run_on_stack\n"
+        ".type camll_run_on_stack, @function\n"
+        "camll_run_on_stack:\n"
+        "  pushl %ebp\n"
+        "  movl %esp, %ebp\n"
+        "  movl 8(%ebp), %eax\n"
+        "  movl 12(%ebp), %ecx\n"
+        "  movl 16(%ebp), %esp\n"
+        "  subl $12, %esp\n"
+        "  pushl %ecx\n"
+        "  calll *%eax\n"
+        "  movl %ebp, %esp\n"
+        "  popl %ebp\n"
+        "  retl\n"
         ".size camll_run_on_stack, .-camll_run_on_stack\n");
 #elif defined(__aarch64__)
 __asm__(".text\n"

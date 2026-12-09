@@ -46,7 +46,15 @@ CC="clang --target=TRIPLE --sysroot=DIR" --disable-native-compiler`, then
 LLVM supports the statepoints and the guaranteed tail calls the generated
 code needs on x86-64, i686, AArch64 and LoongArch64 (not on ARM, RISC-V,
 PowerPC, MIPS, SystemZ, WebAssembly as of LLVM 23). Tested: x86-64, AArch64
-(qemu).
+(qemu), i686.
+
+On 32-bit targets (a data layout with 32-bit pointers), the integers of the
+size of a word are written `iW` in the generated code, replaced at the end;
+the stack maps go through assembly code (their 64-bit addresses of
+functions have no relocation in 32-bit ELF, and LLVM writes the calls of the
+statepoints as 64-bit calls on i686); with `tailcc`, only one argument and
+the closure go in registers on i686, the others through `camll_args`. The
+stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
 
 ## Modules
 

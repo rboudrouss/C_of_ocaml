@@ -535,6 +535,12 @@ let () =
          else Call);
       if Option.is_some !target || !Ll_target.portable
       then Ll_target.datalayout := clang_datalayout !cc target_flags;
+      if Str.string_match (Str.regexp ".*-p:32") !Ll_target.datalayout 0
+      then (
+        Ll_target.word_size := 4;
+        Targetint.set_num_bits 31);
+      (* With [tailcc], 2 registers hold arguments on i686 *)
+      if arch "i[3-6]86" then Ll_target.register_args := 1;
       try
         let ll, sections = compile ~input_file ~profile:!profile in
         if Filename.check_suffix output ".ll"
@@ -597,30 +603,71 @@ let () =
             else [ bitcode ]
           in
           let objects = List.map parts ~f:(fun f -> f ^ ".o") in
-          run_parallel
-            (List.map2 parts objects ~f:(fun f o ->
-                 (* The stack maps, in a section whose bounds the linker gives *)
-                 Printf.sprintf
-                   "%s -O%d %s -relocation-model=%s -filetype=obj %s -o %s && %s \
-                    --rename-section .llvm_stackmaps=camll_stackmaps,alloc,load,%sdata,contents \
-                    %s"
-                   !llc
-                   !level
-                   (String.concat
-                      ~sep:" "
-                      ((match !target with
-                       | Some t -> [ "-mtriple=" ^ quote t ]
-                       | None -> [])
-                      @
-                      (* The unwind tables of LLVM are wrong where the
-                         prologue is not at the start *)
-                      if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else []))
-                   (if portable then "pic" else "static")
-                   (quote f)
-                   (quote o)
-                   objcopy
-                   (if portable then "" else "readonly,")
-                   (quote o)));
+          let llc_flags =
+            Printf.sprintf
+              "-O%d %s -relocation-model=%s"
+              !level
+              (String.concat
+                 ~sep:" "
+                 ((match !target with
+                  | Some t -> [ "-mtriple=" ^ quote t ]
+                  | None -> [])
+                 @
+                 (* The unwind tables of LLVM are wrong where the prologue is
+                    not at the start *)
+                 if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else []))
+              (if portable then "pic" else "static")
+          in
+          (* The stack maps, in a section whose bounds the linker gives *)
+          let rename o =
+            Printf.sprintf
+              "%s --rename-section .llvm_stackmaps=camll_stackmaps,alloc,load,%sdata,contents %s"
+              objcopy
+              (if portable then "" else "readonly,")
+              (quote o)
+          in
+          if !Ll_target.word_size = 8
+          then
+            run_parallel
+              (List.map2 parts objects ~f:(fun f o ->
+                   Printf.sprintf
+                     "%s %s -filetype=obj %s -o %s && %s"
+                     !llc
+                     llc_flags
+                     (quote f)
+                     (quote o)
+                     (rename o)))
+          else (
+            (* The addresses of the functions in the stack maps have 64 bits,
+               which the relocations of 32-bit ELF cannot have: they are
+               written as two words *)
+            run_parallel
+              (List.map parts ~f:(fun f ->
+                   Printf.sprintf "%s %s -filetype=asm %s -o %s" !llc llc_flags (quote f) (quote (f ^ ".s"))));
+            List.iter parts ~f:(fun f ->
+                let s =
+                  Str.global_replace
+                    (Str.regexp "^\\([ \t]*\\)\\.quad[ \t]+\\([A-Za-z_.$][A-Za-z0-9_.$@]*\\)$")
+                    "\\1.long \\2\n\\1.long 0"
+                    (read_file (f ^ ".s"))
+                in
+                (* LLVM writes the calls of the statepoints as 64-bit calls,
+                   of the same encoding as the 32-bit ones *)
+                let s =
+                  if arch "i[3-6]86"
+                  then Str.global_replace (Str.regexp "^\\([ \t]*\\)callq\\([ \t]\\)") "\\1calll\\2" s
+                  else s
+                in
+                write_file (f ^ ".s") s);
+            run_parallel
+              (List.map2 parts objects ~f:(fun f o ->
+                   Printf.sprintf
+                     "%s %s -c %s -o %s && %s"
+                     !cc
+                     target_flags
+                     (quote (f ^ ".s"))
+                     (quote o)
+                     (rename o))));
           if times () then Format.eprintf "  llc: %a@." Timer.print t;
           let runtime =
             match !runtime_object with

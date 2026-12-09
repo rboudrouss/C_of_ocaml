@@ -10,6 +10,7 @@
 #   OCAMLRUNPARAM  passed to the programs (s=4k stresses the GC)
 #   REF=bytecode   compare with the output of ocamlrun rather than the
 #                  .expected files
+#   OCAMLRUN       the ocamlrun of the reference (default: ocamlrun)
 #   JOBS           parallel jobs (default: the number of processors)
 #   RUNTIME_CFLAGS options of clang for the runtime (default: -DCAMLL_PORTABLE
 #                  -fPIC with --portable or --target in LLOO_FLAGS)
@@ -69,7 +70,7 @@ run_test() {
     -o "$name.bc" > build.log 2>&1 || { res SKIP ocamlc; return; }
   if [ "${REF:-}" = bytecode ]; then
     exp=$w/ocamlrun.txt
-    timeout 60 ocamlrun "./$name.bc" > "$exp" 2>&1
+    timeout 60 "${OCAMLRUN:-ocamlrun}" "./$name.bc" > "$exp" 2>&1
   fi
   timeout 600 "$LLVM_OF_OCAML" $LLOO_FLAGS --runtime-object "$WORKDIR/camll_runtime.o" \
     "$name.bc" -o "$name.exe" > lloo.log 2>&1 \
