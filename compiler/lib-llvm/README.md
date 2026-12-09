@@ -102,7 +102,9 @@ stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
 - **Calling convention**: OCaml functions are `tailcc` (guaranteed tail
   calls, `musttail`), with their arguments then their closure. Beyond 5
   arguments, the others go through a thread-local array (`camll_args`)
-  read by the callee on entry, so that no argument is on the stack. Tail
+  read by the callee on entry, so that no argument is on the stack. The
+  GC does not scan this array: its accesses are volatile, so that LLVM
+  never moves them across an allocation or a call. Tail
   calls cannot be statepoints: once the inlining is done, the driver marks
   those left `gc-leaf-function`.
 
@@ -113,6 +115,16 @@ stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
   then return unboxed numbers. C primitives which may raise are called
   through wrappers (`camll_ccallN`) turning their `longjmp` into an
   exception result.
+
+- **Backtraces** are those of the bytecode: the locations (enclosing
+  definition, range) are those of the debug events of the bytecode, the
+  code of a function inlined by js_of_ocaml keeps the location of its call
+  (`Parse_bytecode.Debug.inlined_at`), and a tail call leaves no frame. An
+  exception records the location of the raise, then of each call it goes
+  through. Each call which may trigger a GC has its location in its record
+  of the stack maps (a `"deopt"` operand bundle, to which LLVM adds the
+  locations of the calls it inlines), from which the runtime builds
+  `Printexc.get_callstack`.
 
 - **Allocations** are calls of an allocation function (`allockind`) during
   the optimizations, which LLVM may remove, then inline code bumping the
