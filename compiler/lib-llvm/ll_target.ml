@@ -46,3 +46,12 @@ type tls =
 let tls = ref Direct
 
 let tls_variables = [ "caml_state"; "camll_running"; "camll_stack_limit"; "camll_args"; "camll_msg"; "camll_msg_n" ]
+
+(* The size of a word (of a value) in bytes; the generated code names the
+   integers of this size [iW] (see [Ll_generate]) *)
+let word_size = ref 8
+
+(* The arguments of the OCaml functions passed in registers, the closure
+   being the last one; the others go through [camll_args] (with [tailcc],
+   2 registers on i686) *)
+let register_args = ref 5

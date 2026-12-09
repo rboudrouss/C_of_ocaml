@@ -63,7 +63,8 @@ let header ~wosize ~tag =
 
 (* The address (in address space 0) of the first field of the static block
    [name] *)
-let static_address name = Printf.sprintf "getelementptr inbounds (i8, ptr @%s, i64 8)" name
+let static_address name =
+  Printf.sprintf "getelementptr inbounds (i8, ptr @%s, iW %d)" name (word_size ())
 
 (* As an OCaml value *)
 let static_value name =
@@ -74,17 +75,26 @@ type field =
   | Word of int64
   | Pointer of string  (** An address in address space 0 *)
   | Double of int64
+  | Int64 of int64
 
 let field_text f =
   match f with
-  | Word i -> "i64", Printf.sprintf "i64 %Ld" i
+  | Word i -> "iW", "iW " ^ word_literal i
   | Pointer p -> "ptr", Printf.sprintf "ptr %s" p
   | Double d -> "double", Printf.sprintf "double %s" (double_bits d)
+  | Int64 i -> "i64", Printf.sprintf "i64 %Ld" i
+
+(* Its size in words *)
+let field_words f =
+  match f with
+  | Word _ | Pointer _ -> 1
+  | Double _ | Int64 _ -> 8 / word_size ()
 
 (* A block of static data, shared with any block of the same contents;
    [constant] if it is never written *)
 let static_block out ~constant ~tag fields =
-  let fields = Word (header ~wosize:(List.length fields) ~tag) :: fields in
+  let wosize = List.fold_left fields ~init:0 ~f:(fun n f -> n + field_words f) in
+  let fields = Word (header ~wosize ~tag) :: fields in
   let texts = List.map fields ~f:field_text in
   let ty = "<{ " ^ String.concat ~sep:", " (List.map texts ~f:fst) ^ " }>" in
   let init = "<{ " ^ String.concat ~sep:", " (List.map texts ~f:snd) ^ " }>" in
@@ -108,17 +118,18 @@ let words_of_bytes s =
   (* Little-endian words of the string [s] followed by the padding of
      OCaml strings *)
   let len = String.length s in
-  let wosize = (len / 8) + 1 in
-  let bytes = Bytes.make (wosize * 8) '\000' in
+  let ws = word_size () in
+  let wosize = (len / ws) + 1 in
+  let bytes = Bytes.make (wosize * ws) '\000' in
   Bytes.blit_string ~src:s ~src_pos:0 ~dst:bytes ~dst_pos:0 ~len;
-  Bytes.set bytes ((wosize * 8) - 1) (Char.chr ((wosize * 8) - 1 - len));
+  Bytes.set bytes ((wosize * ws) - 1) (Char.chr ((wosize * ws) - 1 - len));
   List.init ~len:wosize ~f:(fun i ->
       let w = ref 0L in
-      for j = 7 downto 0 do
+      for j = ws - 1 downto 0 do
         w :=
           Int64.logor
             (Int64.shift_left !w 8)
-            (Int64.of_int (Char.code (Bytes.get bytes ((i * 8) + j))))
+            (Int64.of_int (Char.code (Bytes.get bytes ((i * ws) + j))))
       done;
       Word !w)
 
@@ -156,7 +167,7 @@ and block_constant out c =
         out
         ~constant:true
         ~tag:Obj.custom_tag
-        [ Pointer "@caml_int64_ops"; Word i ]
+        [ Pointer "@caml_int64_ops"; Int64 i ]
   | Int32 i ->
       static_block
         out
@@ -192,11 +203,11 @@ let constant_value out c =
 let constant_repr out c r =
   match r, c with
   | Val, _ -> constant_value out c
-  | Tag, Int i -> Printf.sprintf "%Ld" (tagged (Targetint.to_int64 i))
+  | Tag, Int i -> word_literal (tagged (Targetint.to_int64 i))
   | Dbl, Float f -> double_bits f
   | I64, Int64 i -> Printf.sprintf "%Ld" i
   | I32, Int32 i -> Printf.sprintf "%ld" i
-  | Nat, NativeInt i -> Printf.sprintf "%Ld" i
+  | Nat, NativeInt i -> word_literal i
   | (Tag | Dbl | I64 | I32 | Nat), _ -> (
       (* Dead code *)
       match r with

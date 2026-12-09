@@ -65,18 +65,21 @@ let var ctx x =
 let alloc ctx ~wosize ~tag =
   let hd = Int64.(logor (shift_left (of_int wosize) 10) (of_int tag)) in
   if wosize <= 256
-  then ins ctx.b "call ptr addrspace(1) @camll_alloc_fn(i64 %d, i64 %Ld)" wosize hd
+  then ins ctx.b "call ptr addrspace(1) @camll_alloc_fn(iW %d, iW %s)" wosize (word_literal hd)
   else (
     record_sp ctx;
-    ins ctx.b "call ptr addrspace(1) @camll_alloc_shr(i64 %d, i64 %d)" wosize tag)
+    ins ctx.b "call ptr addrspace(1) @camll_alloc_shr(iW %d, iW %d)" wosize tag)
 
 let init_field ctx ~wosize v i x =
   if wosize <= 256
   then store_field ctx.b v i x
   else emitf ctx.b "call void @caml_initialize(ptr addrspace(1) %s, ptr addrspace(1) %s) %s" (field_addr ctx.b v i) x leaf
 
+(* The size of a double, of an integer of 64 bits, in words *)
+let double_wosize () = 8 / word_size ()
+
 let box_double ctx d =
-  let v = alloc ctx ~wosize:1 ~tag:Obj.double_tag in
+  let v = alloc ctx ~wosize:(double_wosize ()) ~tag:Obj.double_tag in
   emitf ctx.b "store double %s, ptr addrspace(1) %s" d v;
   v
 
@@ -88,7 +91,12 @@ let custom_ops r =
   | Val | Tag | Dbl -> assert false
 
 let box_custom ctx r i =
-  let v = alloc ctx ~wosize:2 ~tag:Obj.custom_tag in
+  let wosize =
+    match r with
+    | I64 -> 1 + double_wosize ()
+    | _ -> 2
+  in
+  let v = alloc ctx ~wosize ~tag:Obj.custom_tag in
   emitf ctx.b "store ptr %s, ptr addrspace(1) %s" (custom_ops r) v;
   emitf ctx.b "store %s %s, ptr addrspace(1) %s" (lltype r) i (field_addr ctx.b v 1);
   v
@@ -221,7 +229,7 @@ let raise_exn ctx traps exn =
       if repr_equal ctx.ret Val
       then
         (* An exception result, derived from the exception for LLVM *)
-        return_value ctx Val (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 2" exn)
+        return_value ctx Val (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, iW 2" exn)
       else (
         emitf ctx.b "call void @camll_fatal_uncaught(ptr addrspace(1) %s)" exn;
         emit ctx.b "unreachable")
@@ -261,7 +269,7 @@ let backtrace ctx kind =
 let check_exn ctx traps r =
   if List.is_empty traps then ctx.raises_self <- true;
   let ri = to_int ctx.b r in
-  let c = ins ctx.b "icmp eq i64 %s, 2" (ins ctx.b "and i64 %s, 3" ri) in
+  let c = ins ctx.b "icmp eq iW %s, 2" (ins ctx.b "and iW %s, 3" ri) in
   let x = fresh_label ctx.b "X" in
   let n = fresh_label ctx.b "N" in
   emitf ctx.b "br i1 %s, label %%%s, label %%%s, %s" c x n unlikely;
@@ -269,5 +277,5 @@ let check_exn ctx traps r =
   backtrace ctx `Call;
   (match traps with
   | [] when repr_equal ctx.ret Val -> return_value ctx Val r
-  | _ -> raise_exn ctx traps (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, i64 -2" r));
+  | _ -> raise_exn ctx traps (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, iW -2" r));
   switch_to ctx.b n

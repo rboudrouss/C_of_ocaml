@@ -35,17 +35,27 @@ type repr =
 
 let repr_equal (a : repr) b = Poly.equal a b
 
+(* The integers of the size of a word *)
+let iw = "iW"
+
+let word_size () = !Ll_target.word_size
+
 let lltype r =
   match r with
   | Val -> "ptr addrspace(1)"
-  | Tag | I64 | Nat -> "i64"
+  | Tag | Nat -> iw
+  | I64 -> "i64"
   | Dbl -> "double"
   | I32 -> "i32"
 
 let vt = "ptr addrspace(1)"
 
+(* A word as an LLVM constant, wrapped to the size of a word *)
+let word_literal i =
+  if word_size () = 8 then Int64.to_string i else Int32.to_string (Int64.to_int32 i)
+
 (* A tagged integer as an LLVM constant of type [vt] *)
-let val_of_int64 i = Printf.sprintf "inttoptr (i64 %Ld to ptr addrspace(1))" i
+let val_of_int64 i = Printf.sprintf "inttoptr (iW %s to ptr addrspace(1))" (word_literal i)
 
 let tagged i = Int64.add (Int64.shift_left i 1) 1L
 
@@ -60,7 +70,9 @@ let llstring s =
   Buffer.add_string b "c\"";
   String.iter s ~f:(fun c ->
       match c with
-      | ' ' .. '~' when not (Char.equal c '"' || Char.equal c '\\') -> Buffer.add_char b c
+      | ' ' .. '~' when not (Char.equal c '"' || Char.equal c '\\' || Char.equal c 'W') ->
+          (* (W escaped: [iW] is replaced in the text) *)
+          Buffer.add_char b c
       | _ -> Printf.bprintf b "\\%02X" (Char.code c));
   Buffer.add_char b '"';
   Buffer.contents b
@@ -160,13 +172,17 @@ let output b buf =
 
 (* Common instructions *)
 
-let to_int b v = ins b "ptrtoint ptr addrspace(1) %s to i64" v
+let to_int b v = ins b "ptrtoint ptr addrspace(1) %s to iW" v
 
-let of_int b i = ins b "inttoptr i64 %s to ptr addrspace(1)" i
+let of_int b i = ins b "inttoptr iW %s to ptr addrspace(1)" i
 
 (* The address of field [i] of [v] *)
 let field_addr b v i =
-  if i = 0 then v else ins b "getelementptr inbounds i8, ptr addrspace(1) %s, i64 %d" v (8 * i)
+  if i = 0 then v else ins b "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d" v (word_size () * i)
+
+(* The address of the double [i] of the float block [v] *)
+let double_field_addr b v i =
+  if i = 0 then v else ins b "getelementptr inbounds double, ptr addrspace(1) %s, iW %d" v i
 
 let load_field b v i = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (field_addr b v i)
 
@@ -184,8 +200,8 @@ let tbaa_bigarray = "!tbaa !6, !invariant.load !8"
 let header b v =
   ins
     b
-    "load i64, ptr addrspace(1) %s, %s"
-    (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
+    "load iW, ptr addrspace(1) %s, %s"
+    (ins b "getelementptr i8, ptr addrspace(1) %s, iW -%d" v (word_size ()))
     tbaa_header
 
 (* The size of a block never changes (unlike its color, or the tag of a lazy
@@ -194,29 +210,46 @@ let wosize b v =
   let h =
     ins
       b
-      "load i64, ptr addrspace(1) %s, %s, !invariant.load !8"
-      (ins b "getelementptr i8, ptr addrspace(1) %s, i64 -8" v)
+      "load iW, ptr addrspace(1) %s, %s, !invariant.load !8"
+      (ins b "getelementptr i8, ptr addrspace(1) %s, iW -%d" v (word_size ()))
       tbaa_header
   in
-  ins b "lshr i64 %s, 10" h
+  ins b "lshr iW %s, 10" h
 
-let tag b v = ins b "and i64 %s, 255" (header b v)
+let tag b v = ins b "and iW %s, 255" (header b v)
+
+(* The number of elements of a float array: its size in words on 64-bit
+   platforms *)
+let float_array_length b v =
+  if word_size () = 8 then wosize b v else ins b "lshr iW %s, 1" (wosize b v)
+
+(* Of an array, which may be a float array *)
+let array_length b v =
+  if word_size () = 8
+  then wosize b v
+  else
+    ins
+      b
+      "select i1 %s, iW %s, iW %s"
+      (ins b "icmp eq iW %s, %d" (tag b v) Obj.double_array_tag)
+      (float_array_length b v)
+      (wosize b v)
 
 (* Tagging *)
-let untag b i = ins b "ashr i64 %s, 1" i
+let untag b i = ins b "ashr iW %s, 1" i
 
-let tag_int b i = ins b "or i64 %s, 1" (ins b "shl i64 %s, 1" i)
+let tag_int b i = ins b "or iW %s, 1" (ins b "shl iW %s, 1" i)
 
-let bool_of_i1 b c = ins b "select i1 %s, i64 3, i64 1" c
+let bool_of_i1 b c = ins b "select i1 %s, iW 3, iW 1" c
 
-let i1_of_bool b i = ins b "icmp ne i64 %s, 1" i
+let i1_of_bool b i = ins b "icmp ne iW %s, 1" i
 
 (* The calling convention of the OCaml functions (tailcc): the first
    [max_reg_args] arguments, then the closure, in registers; the others in
    [camll_args], a thread-local array, which the callee reads on entry. No
    argument goes on the stack, so that a tail call never moves the return
    address of the frame it replaces (see the runtime). *)
-let max_reg_args = 5
+let max_reg_args () = !Ll_target.register_args
 
 let max_extra_args = 256
 
@@ -226,13 +259,30 @@ let tls b name = ins b "call ptr @camll_tls.%s()" name
 let extra_arg_addr b i =
   ins b "getelementptr inbounds [%d x i64], ptr %s, i64 0, i64 %d" max_extra_args (tls b "camll_args") i
 
+(* The arguments in registers and the others: the first ones, of the size
+   of a word on 32-bit platforms (the others would go on the stack) *)
+let split_args l =
+  let max = max_reg_args () in
+  let rec split n l =
+    match l with
+    | [] -> [], []
+    | ((t, _) as x) :: r ->
+        if n < max && (word_size () = 8 || String.equal t vt || String.equal t iw)
+        then
+          let regs, extra = split (n + 1) r in
+          x :: regs, extra
+        else
+          let regs, extra = split n r in
+          regs, x :: extra
+  in
+  split 0 l
+
 (* The arguments of a call, [(type, value)] pairs, then the closure: the
    extra arguments are stored, the others returned as the text of the
    arguments *)
 let pass_args b args closure =
-  let n = List.length args in
-  if n > max_reg_args + max_extra_args then failwith "llvm_of_ocaml: too many arguments";
-  let regs, extra = if n > max_reg_args then List.take max_reg_args args else args, [] in
+  let regs, extra = split_args args in
+  if List.length extra > max_extra_args then failwith "llvm_of_ocaml: too many arguments";
   List.iteri extra ~f:(fun i (t, v) -> emitf b "store %s %s, ptr %s" t v (extra_arg_addr b i));
   String.concat ~sep:", " (List.map (regs @ [ closure ]) ~f:(fun (t, v) -> t ^ " " ^ v))
 
@@ -240,7 +290,6 @@ let pass_args b args closure =
    extra ones are loaded (the builder being at the entry), the others
    returned as the text of the parameters *)
 let receive_params b params closure =
-  let n = List.length params in
-  let regs, extra = if n > max_reg_args then List.take max_reg_args params else params, [] in
+  let regs, extra = split_args params in
   List.iteri extra ~f:(fun i (t, v) -> emitf b "%s = load %s, ptr %s" v t (extra_arg_addr b i));
   String.concat ~sep:", " (List.map (regs @ [ closure ]) ~f:(fun (t, v) -> t ^ " " ^ v))

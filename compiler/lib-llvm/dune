@@ -1,7 +1,7 @@
 (library
  (name llvm_of_ocaml_compiler)
  (synopsis "Llvm_of_ocaml compiler library")
- (libraries c_of_ocaml_compiler js_of_ocaml_compiler)
+ (libraries c_of_ocaml_compiler js_of_ocaml_compiler str)
  (flags
   (:standard
    -w
