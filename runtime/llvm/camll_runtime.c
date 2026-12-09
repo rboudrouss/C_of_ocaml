@@ -2360,7 +2360,11 @@ CAMLprim value caml_continuation_use_noexc(value cont)
   value v;
   /* The major GC may not have scanned the fibers of the continuation yet:
      once taken, they are no longer reachable from it */
+#if CAMLL_OCAML_5_5
   if (!Is_young(cont) && caml_marking_started()) caml_darken_cont(cont);
+#else
+  if (!Is_young(cont)) caml_darken_cont(cont);
+#endif
   v = Field(cont, 0);
   Field(cont, 0) = Val_ptr(NULL);
   return v;
