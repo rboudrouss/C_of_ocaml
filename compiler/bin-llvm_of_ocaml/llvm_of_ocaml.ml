@@ -722,7 +722,7 @@ let () =
           let libs = stub_libraries ~ocaml_lib sections in
           run
             (Printf.sprintf
-               "%s %s %s -o %s %s %s %s %s %s %s -ldl"
+               "%s %s %s -o %s %s %s -Wl,--start-group %s %s %s -Wl,--end-group %s -ldl"
                !cc
                target_flags
                (if portable
