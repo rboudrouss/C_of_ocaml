@@ -322,6 +322,11 @@ let ocaml_config () =
 let compile ~input_file ~profile =
   let ic = open_in_bin input_file in
   let sections = read_sections ic in
+  Ll_target.stdlib_override :=
+    Option.map (section "OSLD" sections) ~f:(fun s ->
+        match String.index_opt s '\000' with
+        | Some i -> String.sub s ~pos:0 ~len:i
+        | None -> s);
   seek_in ic 0;
   let debug = Parse_bytecode.has_debug_section ic in
   (* Backtraces with locations when the bytecode has debug events (ocamlc
@@ -570,6 +575,14 @@ let () =
         Targetint.set_num_bits 31);
       (* With [tailcc], 2 registers hold arguments on i686 *)
       if arch "i[3-6]86" then Ll_target.register_args := 1;
+      (Ll_target.stdlib_default :=
+         match !target_lib with
+         | Some d -> d
+         | None -> (
+             let config = ocaml_config () in
+             match section "standard_library_default" config with
+             | Some d -> d
+             | None -> Option.value ~default:"" (section "standard_library" config)));
       try
         let ll, sections = compile ~input_file ~profile:!profile in
         if Filename.check_suffix output ".ll"

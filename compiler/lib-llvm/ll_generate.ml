@@ -319,6 +319,20 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   Printf.bprintf tables "@camll_global_data_size = constant iW %d\n" (global_data_size p);
   Printf.bprintf tables "@camll_max_arity = constant iW %d\n" max_arity;
   Buffer.add_string tables (Ll_data.locations_table prog.out);
+  (let str name s =
+     Printf.bprintf
+       tables
+       "@%s = private unnamed_addr constant [%d x i8] %s\n"
+       name
+       (String.length s + 1)
+       (Ll_ir.llstring (s ^ "\000"))
+   in
+   str "camll_stdlib_s0" !Ll_target.stdlib_default;
+   Option.iter !Ll_target.stdlib_override ~f:(str "camll_stdlib_s1");
+   Printf.bprintf
+     tables
+     "@camll_stdlib_paths = constant [2 x ptr] [ptr @camll_stdlib_s0, ptr %s]\n"
+     (if Option.is_some !Ll_target.stdlib_override then "@camll_stdlib_s1" else "null"));
   Printf.bprintf
     tables
     "@camll_pap_code = constant [%d x ptr] [ %s ]\n"

@@ -3245,8 +3245,25 @@ struct ext_table caml_prim_name_table;
 struct ext_table caml_shared_libs_path;
 
 #if CAMLL_OCAML_5_5
-/* Defined with the table of primitives by ocamlc -custom (prims.c) */
+#include <caml/startup.h>
+
+/* Defined with the table of primitives by ocamlc -custom (prims.c); the
+   generated code gives it, and the value given to the linker if any */
 const char_os *caml_runtime_standard_library_default = T("");
+/* (defined by startup_byt.c) */
+const char_os *caml_runtime_standard_library_effective = NULL;
+extern const char_os *const camll_stdlib_paths[2] __attribute__((weak));
+
+static void camll_init_stdlib(const char_os *exe_name)
+{
+  if (camll_stdlib_paths != NULL) {
+    caml_runtime_standard_library_default = camll_stdlib_paths[0];
+    if (camll_stdlib_paths[1] != NULL)
+      caml_standard_library_default = (char_os *)camll_stdlib_paths[1];
+  }
+  caml_runtime_standard_library_effective = caml_locate_standard_library(
+    exe_name, caml_runtime_standard_library_default, NULL);
+}
 
 CAMLexport char_os *caml_parse_ld_conf(const char_os *stdlib,
                                        struct ext_table *table)
@@ -3517,6 +3534,9 @@ void camll_main(char **argv)
   proc_self_exe = caml_executable_name();
   exe_name = proc_self_exe;
   if (exe_name == NULL) exe_name = caml_search_exe_in_path(argv[0]);
+#if CAMLL_OCAML_5_5
+  camll_init_stdlib(exe_name);
+#endif
   Caml_state->external_raise = NULL;
   caml_init_signals();
   /* The code, for the code pointers of the closures marshaled with

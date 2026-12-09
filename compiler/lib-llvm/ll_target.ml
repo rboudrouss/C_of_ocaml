@@ -55,3 +55,10 @@ let word_size = ref 8
    being the last one; the others go through [camll_args] (with [tailcc],
    2 registers on i686) *)
 let register_args = ref 5
+
+(* The default location of the standard library of the program
+   ([%standard_library_default], OCaml 5.5), and its value given to the
+   linker (-set-runtime-default) *)
+let stdlib_default = ref ""
+
+let stdlib_override : string option ref = ref None
