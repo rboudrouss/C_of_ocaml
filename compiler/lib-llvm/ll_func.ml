@@ -222,13 +222,13 @@ let effect_call ctx traps name args ~tail =
   if !Ll_target.portable
   then returned_closure_call ctx traps name fn args ~tail
   else
-    let text =
-      Printf.sprintf
-        "tailcc %s @%s(%s)"
-        vt
-        fn
-        (String.concat ~sep:", " (List.map args ~f:(fun a -> vt ^ " " ^ a)))
+    let args = List.map args ~f:(fun a -> vt, a) in
+    let last, regs =
+      match List.rev args with
+      | last :: r -> last, List.rev r
+      | [] -> assert false
     in
+    let text = Printf.sprintf "tailcc %s @%s(%s)" vt fn (pass_args b regs last) in
     if tail
     then (
       let r = ins b "musttail call %s" text in
@@ -264,7 +264,7 @@ let check_stack ctx traps =
   let sp =
     if !Ll_target.portable
     then ins b "ptrtoint ptr %s to iW" (ins b "call ptr @llvm.stacksave.p0()")
-    else ins b "call i64 @llvm.read_register.i64(metadata !7)"
+    else ins b "call iW @llvm.read_register.iW(metadata !7)"
   in
   let lim = ins b "load iW, ptr %s" (tls b "camll_stack_limit") in
   let o = fresh_label b "O" and n = fresh_label b "N" in

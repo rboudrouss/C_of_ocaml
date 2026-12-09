@@ -122,21 +122,20 @@ let pap buf ~max_arity m =
    continuations, called by the runtime *)
 let effect_apply buf =
   List.iter [ 1; 3 ] ~f:(fun n ->
-      let args = List.init ~len:n ~f:(fun i -> Printf.sprintf "%s %%a%d" vt i) in
-      let params = String.concat ~sep:", " (args @ [ vt ^ " %f" ]) in
+      let b = create () in
+      let args = List.init ~len:n ~f:(fun i -> vt, Printf.sprintf "%%a%d" i) in
+      let params = receive_params b args (vt, "%f") in
+      let r =
+        ins b "musttail call tailcc %s @camll_apply%d(%s)" vt n (pass_args b args (vt, "%f"))
+      in
+      emitf b "ret %s %s" vt r;
       Printf.bprintf
         buf
-        "define tailcc %s @camll_effect_apply%d(%s) #0 gc \"statepoint-example\" {\n\
-        \  %%r = musttail call tailcc %s @camll_apply%d(%s)\n\
-        \  ret %s %%r\n\
-         }\n"
+        "define tailcc %s @camll_effect_apply%d(%s) #0 gc \"statepoint-example\" {\n"
         vt
         n
-        params
-        vt
-        n
-        params
-        vt)
+        params;
+      finish b buf)
 
 (* [camll_call_exact f n args], called by the runtime *)
 let call_exact buf ~max_arity =
@@ -205,7 +204,7 @@ declare void @camll_bt_call(ptr)
 declare void @camll_bt_raise(ptr addrspace(1), ptr, i32)
 declare ptr addrspace(1) @camll_raise_stack_overflow()
 declare void @camll_fatal_stack_overflow() noreturn
-declare i64 @llvm.read_register.i64(metadata)
+declare iW @llvm.read_register.iW(metadata)
 declare ptr addrspace(1) @camll_apply_slow(ptr addrspace(1), iW, ptr)
 declare ptr addrspace(1) @camll_string_concat(ptr addrspace(1), ptr addrspace(1))
 declare ptr addrspace(1) @camll_format_int(ptr addrspace(1), ptr addrspace(1))
@@ -353,22 +352,27 @@ let fiber_apply buf =
 (* The runtime switches fibers then jumps to the closure to call, or, when
    portable, returns it with its arguments *)
 let effect_declarations () =
-  let cc = if !Ll_target.portable then "" else "tailcc " in
-  Printf.sprintf
-    "declare %sptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr \
+  if !Ll_target.portable
+  then
+    "declare ptr addrspace(1) @camll_resume(ptr addrspace(1), ptr addrspace(1), ptr \
      addrspace(1), ptr addrspace(1))\n\
-     declare %sptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))\n\
-     declare %sptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr \
+     declare ptr addrspace(1) @camll_perform(ptr addrspace(1), ptr addrspace(1))\n\
+     declare ptr addrspace(1) @camll_reperform(ptr addrspace(1), ptr addrspace(1), ptr \
      addrspace(1))\n\
-     %s"
-    cc
-    cc
-    cc
-    (if !Ll_target.portable
-     then
-       "@camll_msg_n = external thread_local(initialexec) global i64\n\
-        @camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]\n"
-     else "")
+     @camll_msg_n = external thread_local(initialexec) global i64\n\
+     @camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]\n"
+  else
+    String.concat
+      ~sep:""
+      (List.map
+         [ "camll_resume", 4; "camll_perform", 2; "camll_reperform", 3 ]
+         ~f:(fun (name, n) ->
+           let regs, _ = split_args (List.init ~len:(n - 1) ~f:(fun _ -> vt, "")) in
+           Printf.sprintf
+             "declare tailcc %s @%s(%s)\n"
+             vt
+             name
+             (String.concat ~sep:", " (List.map (regs @ [ vt, "" ]) ~f:fst))))
 
 let epilogue () =
   Printf.sprintf
@@ -387,6 +391,6 @@ attributes #4 = { nounwind willreturn allockind("alloc") "alloc-family"="camll" 
 !4 = !{!3, !3, i64 0}
 !5 = !{!"bigarray", !2, i64 0}
 !6 = !{!5, !5, i64 0}
-!7 = !{!"rsp\00"}
 !8 = !{}
 |}
+    ^ Printf.sprintf "!7 = !{!\"%s\\00\"}\n" (if word_size () = 8 then "rsp" else "esp")

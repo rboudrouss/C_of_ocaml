@@ -476,7 +476,7 @@ let () =
          the fibers switched with ucontext" )
     ; ( "--target"
       , Arg.String (fun s -> target := Some s)
-      , "TRIPLE Compile for TRIPLE (implies --portable, unless x86_64)" )
+      , "TRIPLE Compile for TRIPLE (implies --portable, unless x86_64 or i686)" )
     ; "--sysroot", Arg.String (fun s -> sysroot := Some s), "DIR The system root of the target"
     ; ( "--target-lib"
       , Arg.String (fun s -> target_lib := Some s)
@@ -515,7 +515,8 @@ let () =
         | None -> command_output (!cc ^ " -dumpmachine")
       in
       let arch p = Str.string_match (Str.regexp p) triple 0 in
-      if not (arch "x86_64") then Ll_target.portable := true;
+      let x86 = arch "x86_64" || arch "i[3-6]86" in
+      if not x86 then Ll_target.portable := true;
       let target_flags =
         String.concat
           ~sep:" "
@@ -528,12 +529,12 @@ let () =
       Ll_target.triple := !target;
       (Ll_target.tls :=
          let linux = Str.string_match (Str.regexp ".*linux") triple 0 in
-         if (not !Ll_target.portable) || ((arch "x86_64" || arch "i[3-6]86") && linux)
+         if (not !Ll_target.portable) || (x86 && linux)
          then Direct
          else if arch "aarch64" && linux
          then Aarch64_thread_pointer
          else Call);
-      if Option.is_some !target || !Ll_target.portable
+      if Option.is_some !target || !Ll_target.portable || not (arch "x86_64")
       then Ll_target.datalayout := clang_datalayout !cc target_flags;
       if Str.string_match (Str.regexp ".*-p:32") !Ll_target.datalayout 0
       then (
@@ -615,7 +616,13 @@ let () =
                  @
                  (* The unwind tables of LLVM are wrong where the prologue is
                     not at the start *)
-                 if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else []))
+                 (if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else [])
+                 @
+                 (* The arguments of the C functions on the stack are stored
+                    in the frame, not pushed after [last_sp] was saved *)
+                 if arch "i[3-6]86" && not portable
+                 then [ "-no-x86-call-frame-opt" ]
+                 else []))
               (if portable then "pic" else "static")
           in
           (* The stack maps, in a section whose bounds the linker gives *)

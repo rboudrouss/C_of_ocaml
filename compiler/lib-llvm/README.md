@@ -28,13 +28,14 @@ jobs of the code generation. Tests: `tools/llvm_of_ocaml_tests.sh`.
 
 ## Targets
 
-On x86-64, the runtime finds the frames of the generated code from the
-layout of its frames, and switches fibers in assembly code. Elsewhere, or
-with `--portable`, it finds them with the unwind tables (`_Unwind_Backtrace`,
-the layout of each frame learned once from them), switches fibers with
-`camll_swap` (x86-64, AArch64) or `swapcontext`, and the generated code
-reaches the thread-local variables through functions which do not keep
-their addresses across calls (a fiber may be resumed by another thread).
+On x86-64 and i686, the runtime finds the frames of the generated code from
+the layout of its frames, and switches fibers in assembly code. Elsewhere,
+or with `--portable`, it finds them with the unwind tables
+(`_Unwind_Backtrace`, the layout of each frame learned once from them),
+switches fibers with `camll_swap` (x86-64, i686, AArch64) or `swapcontext`,
+and the generated code reaches the thread-local variables through functions
+which do not keep their addresses across calls (a fiber may be resumed by
+another thread).
 
 `--target TRIPLE --sysroot DIR --target-lib DIR` compiles for another
 target, with the runtime of OCaml compiled for it (`caml/`, `libcamlrun.a`,
@@ -53,7 +54,8 @@ size of a word are written `iW` in the generated code, replaced at the end;
 the stack maps go through assembly code (their 64-bit addresses of
 functions have no relocation in 32-bit ELF, and LLVM writes the calls of the
 statepoints as 64-bit calls on i686); with `tailcc`, only one argument and
-the closure go in registers on i686, the others through `camll_args`. The
+the closure go in registers on i686, the others through `camll_args` (the
+arguments of `camll_perform`, `camll_reperform`, `camll_resume` too). The
 stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
 
 ## Modules

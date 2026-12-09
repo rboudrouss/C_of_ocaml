@@ -803,7 +803,8 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
         if (f != NULL) {
           fprintf(stderr, " size %u slots", f->stack_size);
           for (int i = 0; i < f->nslots; i++)
-            fprintf(stderr, " %d:%lx", f->ofs[i], *(value *)(sp + f->ofs[i]));
+            fprintf(stderr, " %d:%lx", f->ofs[i],
+                    (unsigned long)*(value *)(sp + f->ofs[i]));
           fprintf(stderr, " derived %d", f->nderived);
         }
         fprintf(stderr, "\n");
@@ -1492,13 +1493,14 @@ value camll_alloc_dummy_function(value size, value arity)
    [camll_resume] of its parent, and the function given to [camll_resume]
    from the [camll_perform] of the fiber. Calls and returns stay paired, as
    the processor predicts them. The functions of the generated code
-   ([tailcc]) pop a word above their return address when they return. A
+   ([tailcc]) pop the bytes above their return address which keep the stack
+   aligned when they return (8 on x86-64, 12 on i686). A
    fiber which has not run yet ([last_sp] is [NULL]) is started by a call,
    which returns to [camll_fiber_return], which jumps to the handler of its
    value or of its exception in its parent. The usual cases are handled in
    assembly code, the others by C functions, which return the stack
-   pointer to restore and the message: the closure, its arguments and
-   their number. */
+   pointer to restore, the message in [camll_msg]: the closure, its
+   arguments and their number. */
 
 #include <caml/fiber.h>
 
@@ -1507,39 +1509,48 @@ value caml_global_data = Val_unit;
 
 #ifndef CAMLL_PORTABLE
 
-#if !defined(__x86_64__)
-#error "llvm_of_ocaml: this architecture needs --portable"
-#endif
-
-#define CAMLL_SAVED_REGS 6
-
-static _Thread_local value camll_msg[5];
-
-struct camll_jump {
-  char *sp;   /* [NULL]: return [msg[1]] instead */
-  value *msg; /* The closure, its arguments, their number */
-};
+_Thread_local value camll_msg[5];
 
 void camll_fiber_return(void);
 
-#define CAMLL_JUMP                       \
-  "  movq %rax, %rsp\n"                  \
-  "  popq %r15\n"                        \
-  "  popq %r14\n"                        \
-  "  popq %r13\n"                        \
-  "  popq %r12\n"                        \
-  "  popq %rbx\n"                        \
-  "  popq %rbp\n"                        \
-  "  cmpq $1, 32(%rdx)\n"                \
-  "  jne 1f\n"                           \
-  "  movq 8(%rdx), %rdi\n"               \
-  "  movq (%rdx), %rsi\n"                \
-  "  jmp camll_effect_apply1\n"          \
-  "1:\n"                                 \
-  "  movq (%rdx), %rcx\n"                \
-  "  movq 8(%rdx), %rdi\n"               \
-  "  movq 16(%rdx), %rsi\n"              \
-  "  movq 24(%rdx), %rdx\n"              \
+#define CAMLL_OFFSETS                                                        \
+  [f_last] "i"(offsetof(struct camll_fiber, last_sp)),                       \
+    [f_parent] "i"(offsetof(struct camll_fiber, parent)),                    \
+    [f_heff] "i"(offsetof(struct camll_fiber, heff)),                        \
+    [f_saved] "i"(offsetof(struct camll_fiber, saved_sp)),                   \
+    [f_roots] "i"(offsetof(struct camll_fiber, local_roots)),                \
+    [f_raise] "i"(offsetof(struct camll_fiber, external_raise)),             \
+    [f_running] "i"(offsetof(struct camll_fiber, running)),                  \
+    [f_limit] "i"(offsetof(struct camll_fiber, stack_limit)),                \
+    [d_roots] "i"(offsetof(caml_domain_state, local_roots)),                 \
+    [d_raise] "i"(offsetof(caml_domain_state, external_raise)),              \
+    [d_stack] "i"(offsetof(caml_domain_state, current_stack)),               \
+    [d_young_start] "i"(offsetof(caml_domain_state, young_start)),           \
+    [d_young_end] "i"(offsetof(caml_domain_state, young_end))
+
+#if defined(__x86_64__)
+
+#define CAMLL_SAVED_REGS 6
+
+/* The stack pointer [%rax] restored, the closure of [camll_msg] called */
+#define CAMLL_JUMP                               \
+  "  movq %rax, %rsp\n"                          \
+  "  popq %r15\n"                                \
+  "  popq %r14\n"                                \
+  "  popq %r13\n"                                \
+  "  popq %r12\n"                                \
+  "  popq %rbx\n"                                \
+  "  popq %rbp\n"                                \
+  "  cmpq $1, %fs:camll_msg@tpoff+32\n"          \
+  "  jne 1f\n"                                   \
+  "  movq %fs:camll_msg@tpoff+8, %rdi\n"         \
+  "  movq %fs:camll_msg@tpoff, %rsi\n"           \
+  "  jmp camll_effect_apply1\n"                  \
+  "1:\n"                                         \
+  "  movq %fs:camll_msg@tpoff, %rcx\n"           \
+  "  movq %fs:camll_msg@tpoff+8, %rdi\n"         \
+  "  movq %fs:camll_msg@tpoff+16, %rsi\n"        \
+  "  movq %fs:camll_msg@tpoff+24, %rdx\n"        \
   "  jmp camll_effect_apply3\n"
 
 #define CAMLL_SWITCH(name, last_sp, saved_sp) \
@@ -1560,7 +1571,7 @@ void camll_fiber_return(void);
   "  jz 2f\n"                                 \
   CAMLL_JUMP                                  \
   "2:\n"                                      \
-  "  movq 8(%rdx), %rax\n"                    \
+  "  movq %fs:camll_msg@tpoff+8, %rax\n"      \
   "  addq $56, %rsp\n"                        \
   "  ret $8\n"                                \
   ".size " name ", .-" name "\n"
@@ -1612,21 +1623,6 @@ __asm__(".text\n"
   "  popq %%r12\n"                                      \
   "  popq %%rbx\n"                                      \
   "  popq %%rbp\n"
-
-#define CAMLL_OFFSETS                                                        \
-  [f_last] "i"(offsetof(struct camll_fiber, last_sp)),                       \
-    [f_parent] "i"(offsetof(struct camll_fiber, parent)),                    \
-    [f_heff] "i"(offsetof(struct camll_fiber, heff)),                        \
-    [f_saved] "i"(offsetof(struct camll_fiber, saved_sp)),                   \
-    [f_roots] "i"(offsetof(struct camll_fiber, local_roots)),                \
-    [f_raise] "i"(offsetof(struct camll_fiber, external_raise)),             \
-    [f_running] "i"(offsetof(struct camll_fiber, running)),                  \
-    [f_limit] "i"(offsetof(struct camll_fiber, stack_limit)),                \
-    [d_roots] "i"(offsetof(caml_domain_state, local_roots)),                 \
-    [d_raise] "i"(offsetof(caml_domain_state, external_raise)),              \
-    [d_stack] "i"(offsetof(caml_domain_state, current_stack)),               \
-    [d_young_start] "i"(offsetof(caml_domain_state, young_start)),           \
-    [d_young_end] "i"(offsetof(caml_domain_state, young_end))
 
 __attribute__((naked)) value camll_perform(value eff, value cont)
 {
@@ -1704,10 +1700,204 @@ __attribute__((naked)) value camll_reperform(value eff, value cont,
     : CAMLL_OFFSETS);
 }
 
-static struct camll_jump camll_return(value r)
+#elif defined(__i386__)
+
+/* With [tailcc], the first argument is in [%ecx], the last one (the
+   closure) in [%edx], the others in [camll_args] (8 bytes each); the
+   functions pop 12 bytes above their return address. The stubs save the
+   callee-saved registers first. */
+#define CAMLL_SAVED_REGS 4
+
+#define CAMLL_JUMP                                    \
+  "  movl %eax, %esp\n"                               \
+  "  popl %edi\n"                                     \
+  "  popl %esi\n"                                     \
+  "  popl %ebx\n"                                     \
+  "  popl %ebp\n"                                     \
+  "  movl %gs:camll_msg@ntpoff+4, %ecx\n"             \
+  "  movl %gs:camll_msg@ntpoff, %edx\n"               \
+  "  cmpl $1, %gs:camll_msg@ntpoff+16\n"              \
+  "  jne 1f\n"                                        \
+  "  jmp camll_effect_apply1\n"                       \
+  "1:\n"                                              \
+  "  movl %gs:camll_msg@ntpoff+8, %eax\n"             \
+  "  movl %eax, %gs:camll_args@ntpoff\n"              \
+  "  movl %gs:camll_msg@ntpoff+12, %eax\n"            \
+  "  movl %eax, %gs:camll_args@ntpoff+8\n"            \
+  "  jmp camll_effect_apply3\n"
+
+/* [args] stores the arguments of the C function, before the stack pointer
+   to restore and the stack pointer of the caller */
+#define CAMLL_SWITCH(name, args, n)                   \
+  ".globl " name "\n"                                 \
+  ".type " name ", @function\n"                       \
+  name ":\n"                                          \
+  "  movl %esp, %eax\n"                               \
+  "  subl $28, %esp\n"                                \
+  args                                                \
+  "  movl %eax, " #n "(%esp)\n"                       \
+  "  addl $20, %eax\n"                                \
+  "  movl %eax, " #n "+4(%esp)\n"                     \
+  "  call " name "_switch\n"                          \
+  "  testl %eax, %eax\n"                              \
+  "  jz 2f\n"                                         \
+  CAMLL_JUMP                                          \
+  "2:\n"                                              \
+  "  movl %gs:camll_msg@ntpoff+4, %eax\n"             \
+  "  addl $28, %esp\n"                                \
+  "  popl %edi\n"                                     \
+  "  popl %esi\n"                                     \
+  "  popl %ebx\n"                                     \
+  "  popl %ebp\n"                                     \
+  "  ret $12\n"                                       \
+  ".size " name ", .-" name "\n"
+
+__asm__(".text\n"
+        CAMLL_SWITCH("camll_perform_slow",
+                     "  movl %ecx, 0(%esp)\n"
+                     "  movl %edx, 4(%esp)\n", 8)
+        CAMLL_SWITCH("camll_reperform_slow",
+                     "  movl %ecx, 0(%esp)\n"
+                     "  movl %gs:camll_args@ntpoff, %ecx\n"
+                     "  movl %ecx, 4(%esp)\n"
+                     "  movl %edx, 8(%esp)\n", 12)
+        CAMLL_SWITCH("camll_resume_slow",
+                     "  movl %ecx, 0(%esp)\n"
+                     "  movl %gs:camll_args@ntpoff, %ecx\n"
+                     "  movl %ecx, 4(%esp)\n"
+                     "  movl %gs:camll_args@ntpoff+8, %ecx\n"
+                     "  movl %ecx, 8(%esp)\n"
+                     "  movl %edx, 12(%esp)\n", 16)
+        ".globl camll_fiber_return\n"
+        ".type camll_fiber_return, @function\n"
+        "camll_fiber_return:\n"
+        "  subl $28, %esp\n"
+        "  movl %eax, (%esp)\n"
+        "  call camll_fiber_end\n"
+        CAMLL_JUMP
+        ".size camll_fiber_return, .-camll_fiber_return\n");
+
+/* The running fiber [%eax] left for the fiber [%esi], which ends in
+   [%eax]; [%ecx] and [%edx] kept */
+#define CAMLL_FAST_SWITCH                               \
+  "  movl %%esp, %c[f_saved](%%eax)\n"                  \
+  "  movl %%gs:caml_state@ntpoff, %%edi\n"              \
+  "  movl %c[d_roots](%%edi), %%ebx\n"                  \
+  "  movl %%ebx, %c[f_roots](%%eax)\n"                  \
+  "  movl %c[f_roots](%%esi), %%ebx\n"                  \
+  "  movl %%ebx, %c[d_roots](%%edi)\n"                  \
+  "  movl %c[d_raise](%%edi), %%ebx\n"                  \
+  "  movl %%ebx, %c[f_raise](%%eax)\n"                  \
+  "  movl %c[f_raise](%%esi), %%ebx\n"                  \
+  "  movl %%ebx, %c[d_raise](%%edi)\n"                  \
+  "  movl %%esi, %c[d_stack](%%edi)\n"                  \
+  "  movl $0, %c[f_running](%%eax)\n"                   \
+  "  movl $1, %c[f_running](%%esi)\n"                   \
+  "  movl %%esi, %%gs:camll_running@ntpoff\n"           \
+  "  movl %c[f_limit](%%esi), %%ebx\n"                  \
+  "  movl %%ebx, %%gs:camll_stack_limit@ntpoff\n"       \
+  "  movl %%esi, %%eax\n"                               \
+  "  movl %c[f_saved](%%esi), %%esp\n"                  \
+  "  popl %%edi\n"                                      \
+  "  popl %%esi\n"                                      \
+  "  popl %%ebx\n"                                      \
+  "  popl %%ebp\n"
+
+#define CAMLL_SAVE_REGS                                 \
+  "  pushl %%ebp\n"                                     \
+  "  pushl %%ebx\n"                                     \
+  "  pushl %%esi\n"                                     \
+  "  pushl %%edi\n"
+
+__attribute__((naked)) value camll_perform(value eff, value cont)
+{
+  __asm__ volatile(
+    CAMLL_SAVE_REGS
+    "  movl %%gs:camll_running@ntpoff, %%eax\n"
+    "  movl %c[f_parent](%%eax), %%esi\n"
+    "  testl %%esi, %%esi\n"
+    "  jz camll_perform_slow\n"
+    "  leal 20(%%esp), %%ebx\n"
+    "  movl %%ebx, %c[f_last](%%eax)\n"
+    "  leal 1(%%eax), %%ebx\n"
+    "  movl %%ebx, (%%edx)\n"
+    "  movl %%ebx, 4(%%edx)\n"
+    "  movl $0, %c[f_parent](%%eax)\n"
+    "  movl %%edx, %%gs:camll_args@ntpoff\n"
+    "  movl %%ebx, %%gs:camll_args@ntpoff+8\n"
+    "  movl %c[f_heff](%%eax), %%edx\n"
+    CAMLL_FAST_SWITCH
+    "  jmp camll_effect_apply3\n"
+    :
+    : CAMLL_OFFSETS);
+}
+
+__attribute__((naked)) value camll_resume(value stack, value f, value arg,
+                                          value tail)
+{
+  __asm__ volatile(
+    CAMLL_SAVE_REGS
+    "  leal -1(%%ecx), %%esi\n"
+    "  testl %%esi, %%esi\n"
+    "  jz camll_resume_slow\n"
+    "  movl %%gs:camll_running@ntpoff, %%eax\n"
+    "  leal -1(%%edx), %%edi\n"
+    "  testl %%edi, %%edi\n"
+    "  cmovzl %%esi, %%edi\n"
+    "  movl %%eax, %c[f_parent](%%edi)\n"
+    "  leal 20(%%esp), %%ebx\n"
+    "  movl %%ebx, %c[f_last](%%eax)\n"
+    CAMLL_FAST_SWITCH
+    "  movl %%gs:camll_args@ntpoff+8, %%ecx\n"
+    "  movl %%gs:camll_args@ntpoff, %%edx\n"
+    "  cmpl $0, %c[f_last](%%eax)\n"
+    "  je 1f\n"
+    "  jmp camll_effect_apply1\n"
+    "1:\n"
+    "  call camll_effect_apply1\n"
+    "  jmp camll_fiber_return\n"
+    :
+    : CAMLL_OFFSETS);
+}
+
+__attribute__((naked)) value camll_reperform(value eff, value cont,
+                                             value tail)
+{
+  __asm__ volatile(
+    CAMLL_SAVE_REGS
+    "  movl %%gs:camll_running@ntpoff, %%eax\n"
+    "  movl %c[f_parent](%%eax), %%esi\n"
+    "  testl %%esi, %%esi\n"
+    "  jz camll_reperform_slow\n"
+    "  movl %%gs:caml_state@ntpoff, %%edi\n"
+    "  movl %%gs:camll_args@ntpoff, %%ebx\n"
+    "  cmpl %c[d_young_end](%%edi), %%ebx\n"
+    "  jae camll_reperform_slow\n"
+    "  cmpl %c[d_young_start](%%edi), %%ebx\n"
+    "  jbe camll_reperform_slow\n"
+    "  movl %%eax, %c[f_parent]-1(%%edx)\n"
+    "  movl $0, %c[f_parent](%%eax)\n"
+    "  leal 1(%%eax), %%edx\n"
+    "  movl %%edx, 4(%%ebx)\n"
+    "  movl %%edx, %%gs:camll_args@ntpoff+8\n"
+    "  movl %c[f_heff](%%eax), %%edx\n"
+    "  leal 20(%%esp), %%ebx\n"
+    "  movl %%ebx, %c[f_last](%%eax)\n"
+    CAMLL_FAST_SWITCH
+    "  jmp camll_effect_apply3\n"
+    :
+    : CAMLL_OFFSETS);
+}
+
+#else
+#error "llvm_of_ocaml: this architecture needs --portable"
+#endif
+
+/* [NULL]: the stub returns [camll_msg[1]] */
+static char *camll_return(value r)
 {
   camll_msg[1] = r;
-  return (struct camll_jump){NULL, camll_msg};
+  return NULL;
 }
 
 static inline void camll_leave(struct camll_fiber *from, char *saved_sp)
@@ -1718,7 +1908,7 @@ static inline void camll_leave(struct camll_fiber *from, char *saved_sp)
   from->running = 0;
 }
 
-static inline struct camll_jump camll_enter(struct camll_fiber *to)
+static inline char *camll_enter(struct camll_fiber *to)
 {
   to->running = 1;
   camll_running = to;
@@ -1726,7 +1916,7 @@ static inline struct camll_jump camll_enter(struct camll_fiber *to)
   Caml_state->current_stack = (struct stack_info *)to;
   Caml_state->local_roots = to->local_roots;
   Caml_state->external_raise = to->external_raise;
-  return (struct camll_jump){to->saved_sp, camll_msg};
+  return to->saved_sp;
 }
 
 #endif
@@ -1974,8 +2164,8 @@ static struct camll_fiber *camll_new_fiber(void)
   /* Stacks starting at different offsets in their page: on some
      processors, the accesses to the stack of the fiber left and of the
      fiber resumed would alias otherwise */
-  top = f->stack + f->stack_size - ((f->id * 1344) & 4032)
-        - 2 * sizeof(void *) - CAMLL_SAVED_REGS * sizeof(void *);
+  top = f->stack + f->stack_size - ((f->id * 1344) & 4032) - 16
+        - CAMLL_SAVED_REGS * sizeof(void *);
   memset(top, 0, CAMLL_SAVED_REGS * sizeof(void *));
   f->saved_sp = top;
 #else
@@ -2162,7 +2352,7 @@ void caml_continuation_replace(value cont, struct stack_info *stk)
 /* [%resume]: run the fibers [stack] to [tail] (or [stack] alone), whose
    last one gets the running fiber as parent, from the call of [f] to
    [arg] */
-struct camll_jump camll_resume_slow_switch(value stack, value f, value arg,
+char *camll_resume_slow_switch(value stack, value f, value arg,
                                       value tail, char *saved_sp,
                                       char *last_sp)
 {
@@ -2183,7 +2373,7 @@ struct camll_jump camll_resume_slow_switch(value stack, value f, value arg,
 
 /* [%perform]: the parent calls its effect handler with the effect, the
    continuation (allocated by the generated code) and the running fiber */
-struct camll_jump camll_perform_slow_switch(value eff, value cont, char *saved_sp,
+char *camll_perform_slow_switch(value eff, value cont, char *saved_sp,
                                        char *last_sp)
 {
   struct camll_fiber *self = camll_running, *parent = self->parent;
@@ -2206,7 +2396,7 @@ struct camll_jump camll_perform_slow_switch(value eff, value cont, char *saved_s
 /* [%reperform]: an effect not handled by the handler of the running fiber
    goes to the handler of its parent, the fiber added to the
    continuation */
-struct camll_jump camll_reperform_slow_switch(value eff, value cont, value tail,
+char *camll_reperform_slow_switch(value eff, value cont, value tail,
                                          char *saved_sp, char *last_sp)
 {
   struct camll_fiber *self = camll_running, *parent = self->parent;
@@ -2255,7 +2445,7 @@ struct camll_jump camll_reperform_slow_switch(value eff, value cont, value tail,
 static _Thread_local struct camll_fiber *camll_ended = NULL;
 
 /* The end of a fiber: its parent calls the handler of its result */
-struct camll_jump camll_fiber_end(value r)
+char *camll_fiber_end(value r)
 {
   struct camll_fiber *self = camll_running;
   if (camll_ended != NULL) caml_free_stack((struct stack_info *)camll_ended);

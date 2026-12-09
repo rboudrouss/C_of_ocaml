@@ -13,7 +13,8 @@
 #   OCAMLRUN       the ocamlrun of the reference (default: ocamlrun)
 #   JOBS           parallel jobs (default: the number of processors)
 #   RUNTIME_CFLAGS options of clang for the runtime (default: -DCAMLL_PORTABLE
-#                  -fPIC with --portable or --target in LLOO_FLAGS)
+#                  -fPIC with --portable or a --target other than x86 in
+#                  LLOO_FLAGS)
 #   TARGET_LIB     the library of OCaml for the target (see --target-lib)
 #   RUN            a command running the programs (an emulator)
 #   TIMEOUT        the time limit of a program, in seconds (default 60)
@@ -30,7 +31,7 @@ LLOO_FLAGS=${LLOO_FLAGS:-}
 OCAMLC_FLAGS=${OCAMLC_FLAGS:--g}
 LIBDIR=${TARGET_LIB:-$(ocamlfind ocamlc -where)}
 case " $LLOO_FLAGS " in
-  *" --portable "* | *" --target "*) RUNTIME_CFLAGS=${RUNTIME_CFLAGS:--DCAMLL_PORTABLE -fPIC} ;;
+  *" --portable "* | *" --target "[!xi]*) RUNTIME_CFLAGS=${RUNTIME_CFLAGS:--DCAMLL_PORTABLE -fPIC} ;;
 esac
 RUNTIME_CFLAGS=${RUNTIME_CFLAGS:-}
 RUN=${RUN:-}
