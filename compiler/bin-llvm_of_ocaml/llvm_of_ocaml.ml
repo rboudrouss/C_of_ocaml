@@ -230,12 +230,32 @@ let run_parallel cmds =
 (* The static libraries of the C stubs of the shared libraries the
    bytecode executable loads (dllNAME.so -> libNAME.a) *)
 let stub_libraries ~ocaml_lib sections =
+  (* The library of OCaml (of the target), then the search path of ocamlrun *)
+  let env =
+    match Sys.getenv_opt "CAML_LD_LIBRARY_PATH" with
+    | Some p -> List.filter (String.split_on_char ~sep:':' p) ~f:(fun d -> not (String.equal d ""))
+    | None -> []
+  in
+  let ld_conf =
+    try
+      let ic = open_in_text (Filename.concat ocaml_lib "ld.conf") in
+      let rec lines acc =
+        match input_line ic with
+        | l -> lines (if String.equal l "" then acc else l :: acc)
+        | exception End_of_file ->
+            close_in ic;
+            List.rev acc
+      in
+      lines []
+    with Sys_error _ -> []
+  in
   let dirs =
     [ ocaml_lib; Filename.concat ocaml_lib "stublibs" ]
-    @
-    match section "DLPT" sections with
-    | Some s -> split_nul s
-    | None -> []
+    @ env
+    @ (match section "DLPT" sections with
+      | Some s -> split_nul s
+      | None -> [])
+    @ ld_conf
   in
   (* The directories of the packages of the switch *)
   let site = Filename.dirname ocaml_lib in
