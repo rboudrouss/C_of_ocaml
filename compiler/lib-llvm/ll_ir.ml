@@ -283,7 +283,7 @@ let split_args l =
 let pass_args b args closure =
   let regs, extra = split_args args in
   if List.length extra > max_extra_args then failwith "llvm_of_ocaml: too many arguments";
-  List.iteri extra ~f:(fun i (t, v) -> emitf b "store %s %s, ptr %s" t v (extra_arg_addr b i));
+  List.iteri extra ~f:(fun i (t, v) -> emitf b "store volatile %s %s, ptr %s" t v (extra_arg_addr b i));
   String.concat ~sep:", " (List.map (regs @ [ closure ]) ~f:(fun (t, v) -> t ^ " " ^ v))
 
 (* The parameters of a function: [(type, name)] pairs, then the closure. The
@@ -291,5 +291,5 @@ let pass_args b args closure =
    returned as the text of the parameters *)
 let receive_params b params closure =
   let regs, extra = split_args params in
-  List.iteri extra ~f:(fun i (t, v) -> emitf b "%s = load %s, ptr %s" v t (extra_arg_addr b i));
+  List.iteri extra ~f:(fun i (t, v) -> emitf b "%s = load volatile %s, ptr %s" v t (extra_arg_addr b i));
   String.concat ~sep:", " (List.map (regs @ [ closure ]) ~f:(fun (t, v) -> t ^ " " ^ v))
