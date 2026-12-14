@@ -8,6 +8,10 @@ Based on js_of_ocaml master
 [ad17201d](https://github.com/ocsigen/js_of_ocaml/commit/ad17201d3ee52404b616871a7842aea6218155bd)
 (after 6.5.0).
 
+- `--version` names the js_of_ocaml it is based on as `git describe`
+  does: `0.2.0 (based on js_of_ocaml 6.5.0-313-gad17201d)`, 313 commits
+  after 6.5.0.
+
 ## 0.1.0 (2026-11-25)
 
 Based on js_of_ocaml master

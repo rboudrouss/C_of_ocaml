@@ -36,10 +36,10 @@ let memory () =
    --version only to check that the options before it are known *)
 let version = "0.1.0"
 
-(* The last commit of js_of_ocaml merged into this tree, [git merge-base HEAD
-   upstream/master], changed with each merge (the CI checks it). Its VERSION file,
-   [Compiler_version.s], is that of the release before *)
-let js_of_ocaml_base = "ad17201d3ee52404b616871a7842aea6218155bd"
+(* The last commit of js_of_ocaml merged into this tree, as
+   [git describe --tags --abbrev=8 $(git merge-base HEAD upstream/master)]
+   names it, changed with each merge (the CI checks it) *)
+let js_of_ocaml_base = "6.5.0-313-gad17201d"
 
 let usage =
   "Usage: c_of_ocaml [options] program.bc -o program.c\n\
@@ -595,11 +595,7 @@ let () =
     ; ( "--version"
       , Arg.Unit
           (fun () ->
-            Printf.printf
-              "%s (js_of_ocaml %s, after %s)\n"
-              version
-              (String.sub js_of_ocaml_base ~pos:0 ~len:8)
-              Compiler_version.s;
+            Printf.printf "%s (based on js_of_ocaml %s)\n" version js_of_ocaml_base;
             exit 0)
       , " Print the version, and the commit of js_of_ocaml it is based on, and exit" )
     ; "--debug", Arg.String Debug.enable, "NAME Enable the debug output NAME"
