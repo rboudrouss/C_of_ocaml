@@ -763,7 +763,8 @@ let box_numbers ~boxed p st types =
                      are numbers of the same kind, some unboxed. An unboxed
                      number is boxed where it is returned, at most once per
                      call, rather than where it is computed, maybe in a
-                     loop *)
+                     loop, unless it is the result of a call, which may be
+                     a tail call *)
                   if
                     not
                       ((can_unbox_return_value st g
@@ -777,7 +778,10 @@ let box_numbers ~boxed p st types =
                        | _ -> false)
                       ||
                       match Var.Tbl.get types y with
-                      | Number (_, Unboxed) -> true
+                      | Number (_, Unboxed) -> (
+                          match st.global_flow_state.defs.(Var.idx y) with
+                          | Expr (Apply _) -> false
+                          | Expr _ | Phi _ -> true)
                       | _ -> false)
                   then box y)
                 name_opt
