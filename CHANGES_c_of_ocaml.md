@@ -9,6 +9,9 @@
   6.5.0.
 - The dead slots of the shadow stack are cleared once before a loop,
   not before each call in it (nucleic 5 % faster).
+- A number a function returns boxed is boxed where it is returned, not
+  where a loop computes it: a loop summing floats no longer allocates
+  (2.8 times faster).
 
 ## 0.1.0 (2026-11-25)
 
