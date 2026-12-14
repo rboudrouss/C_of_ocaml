@@ -7,6 +7,8 @@
 - `--version` names the js_of_ocaml it is based on as `git describe`
   does: `0.1.0 (based on js_of_ocaml 6.5.0-62-gbfba9baf)`, 62 commits after
   6.5.0.
+- The dead slots of the shadow stack are cleared once before a loop,
+  not before each call in it (nucleic 5 % faster).
 
 ## 0.1.0 (2026-11-25)
 
