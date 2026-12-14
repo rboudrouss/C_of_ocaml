@@ -2,6 +2,12 @@
 
 (Those of js_of_ocaml are in [CHANGES.md](CHANGES.md).)
 
+## 0.2.0 (unreleased)
+
+Based on js_of_ocaml master
+[ad17201d](https://github.com/ocsigen/js_of_ocaml/commit/ad17201d3ee52404b616871a7842aea6218155bd)
+(after 6.5.0).
+
 ## 0.1.0 (2026-11-25)
 
 Based on js_of_ocaml master

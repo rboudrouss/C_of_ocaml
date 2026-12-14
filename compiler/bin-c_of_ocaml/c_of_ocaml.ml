@@ -39,7 +39,7 @@ let version = "0.1.0"
 (* The last commit of js_of_ocaml merged into this tree, [git merge-base HEAD
    upstream/master], changed with each merge (the CI checks it). Its VERSION file,
    [Compiler_version.s], is that of the release before *)
-let js_of_ocaml_base = "bfba9bafc4b6cfbb8b7f496f1c805f5d948c79f4"
+let js_of_ocaml_base = "ad17201d3ee52404b616871a7842aea6218155bd"
 
 let usage =
   "Usage: c_of_ocaml [options] program.bc -o program.c\n\
