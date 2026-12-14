@@ -9,7 +9,10 @@ the js_of_ocaml it is based on is the last commit of js_of_ocaml merged.
 1. `git fetch upstream && git merge upstream/master` (or a tag of a
    release of js_of_ocaml, preferably).
 2. Set `js_of_ocaml_base` in `compiler/bin-c_of_ocaml/c_of_ocaml.ml` to
-   `git merge-base HEAD upstream/master` (the `opam` workflow checks it),
+   `git describe --tags --abbrev=8 $(git merge-base HEAD upstream/master)`
+   (the `opam` workflow checks it), the version of a release when it was
+   merged (`6.6.0`), else the number of commits since one and the commit
+   (`6.5.0-62-gbfba9baf`),
    and update the line "Based on js_of_ocaml" of the unreleased version
    in `CHANGES_c_of_ocaml.md`.
 3. If js_of_ocaml's dependencies changed (`js_of_ocaml-compiler`'s in

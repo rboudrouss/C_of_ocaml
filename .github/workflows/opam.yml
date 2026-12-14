@@ -38,8 +38,8 @@ jobs:
       - run: opam lint c_of_ocaml.opam
       - name: js_of_ocaml_base is the last commit of js_of_ocaml merged
         run: |
-          git fetch -q https://github.com/ocsigen/js_of_ocaml.git master
-          base=$(git merge-base HEAD FETCH_HEAD)
+          git fetch -q --tags https://github.com/ocsigen/js_of_ocaml.git master
+          base=$(git describe --tags --abbrev=8 "$(git merge-base HEAD FETCH_HEAD)")
           if ! grep -q "^let js_of_ocaml_base = \"$base\"$" compiler/bin-c_of_ocaml/c_of_ocaml.ml; then
             echo "::error::js_of_ocaml_base (compiler/bin-c_of_ocaml/c_of_ocaml.ml) is not $base, the last commit of js_of_ocaml merged"
             exit 1
