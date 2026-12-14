@@ -21,6 +21,9 @@
 *     lib-digest/blake2_long_key
 *     lib-obj/new_obj
 
+# OCaml's runtime rounds subnormal hexadecimal floats twice (oxcaml/oxcaml#7969)
+*     basic-float/tfloat_hex
+
 # Deep recursions, also disabled for js_of_ocaml and wasm_of_ocaml
 *     misc/gcwords
 *     misc/pr7168
