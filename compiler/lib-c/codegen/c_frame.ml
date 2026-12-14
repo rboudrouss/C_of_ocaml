@@ -232,6 +232,34 @@ let polls out blocks pc =
     visit pc;
     !tail_call && not (allocates pc), !headers
 
+(* The blocks branching to the start of a loop from outside of it *)
+let loop_entries blocks pc =
+  let state = Addr.Hashtbl.create 16 in
+  let back = Addr.Hashtbl.create 16 in
+  let edges = ref [] in
+  let rec visit pc =
+    Addr.Hashtbl.add state pc true;
+    Code.fold_children
+      blocks
+      pc
+      (fun pc' () ->
+        edges := (pc, pc') :: !edges;
+        match Addr.Hashtbl.find_opt state pc' with
+        | Some true -> Addr.Hashtbl.add back pc pc'
+        | Some false -> ()
+        | None -> visit pc')
+      ();
+    Addr.Hashtbl.replace state pc false
+  in
+  visit pc;
+  let headers = Addr.Hashtbl.fold (fun _ h s -> Addr.Set.add h s) back Addr.Set.empty in
+  List.fold_left !edges ~init:Addr.Set.empty ~f:(fun s (src, dst) ->
+      if
+        Addr.Set.mem dst headers
+        && not (List.exists (Addr.Hashtbl.find_all back src) ~f:(fun h -> h = dst))
+      then Addr.Set.add src s
+      else s)
+
 (* The program samples its allocations ([Gc.Memprof]): the exceptions of
    the callbacks, which an allocation runs, are raised at the polls (see
    [camlc_alloc_small_gc] in camlc_runtime.c) *)

@@ -760,16 +760,23 @@ let box_numbers ~boxed p st types =
               Option.iter
                 ~f:(fun g ->
                   (* The return values of a function are boxed unless they
-                     are numbers of the same kind, some unboxed *)
+                     are numbers of the same kind, some unboxed. An unboxed
+                     number is boxed where it is returned, at most once per
+                     call, rather than where it is computed, maybe in a
+                     loop *)
                   if
                     not
-                      (can_unbox_return_value st g
-                      &&
-                      match
-                        Domain.join_set
-                          (Var.Tbl.get types)
-                          (Var.Map.find g st.global_flow_info.info_return_vals)
-                      with
+                      ((can_unbox_return_value st g
+                       &&
+                       match
+                         Domain.join_set
+                           (Var.Tbl.get types)
+                           (Var.Map.find g st.global_flow_info.info_return_vals)
+                       with
+                       | Number (_, Unboxed) -> true
+                       | _ -> false)
+                      ||
+                      match Var.Tbl.get types y with
                       | Number (_, Unboxed) -> true
                       | _ -> false)
                   then box y)

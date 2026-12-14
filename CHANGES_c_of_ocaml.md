@@ -11,6 +11,11 @@ Based on js_of_ocaml master
 - `--version` names the js_of_ocaml it is based on as `git describe`
   does: `0.2.0 (based on js_of_ocaml 6.5.0-313-gad17201d)`, 313 commits
   after 6.5.0.
+- The dead slots of the shadow stack are cleared once before a loop,
+  not before each call in it (nucleic 5 % faster).
+- A number a function returns boxed is boxed where it is returned, not
+  where a loop computes it: a loop summing floats no longer allocates
+  (2.8 times faster).
 
 ## 0.1.0 (2026-11-25)
 

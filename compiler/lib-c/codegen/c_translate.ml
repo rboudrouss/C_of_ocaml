@@ -969,7 +969,14 @@ let translate_instr ctx traps i =
 
 let translate_last ctx traps last =
   match last with
-  | Return x -> line ctx "%s" (return_stmt ~r:ctx.ret ctx (as_repr ctx ctx.ret x))
+  | Return x ->
+      let own = var_repr ctx x in
+      let e =
+        if repr_equal ctx.ret Value && not (repr_equal own Value)
+        then box own (var ctx x)
+        else as_repr ctx ctx.ret x
+      in
+      line ctx "%s" (return_stmt ~r:ctx.ret ctx e)
   | Raise (x, kind) -> (
       let bt =
         match kind with

@@ -95,6 +95,7 @@ let translate_function
       | Return _ | Raise _ | Stop | Branch _ | Cond _ | Switch _ | Poptrap _ -> ());
   let rooted, live_in = rooted_variables ctx pcs ~params in
   let entry_poll, loop_polls = polls out blocks pc in
+  let loop_entries = loop_entries blocks pc in
   assign_slots ctx pcs ~params ~entry:(pc, args) rooted live_in;
   let frame_size = Var.Hashtbl.fold (fun _ i n -> max n (i + 1)) ctx.slots 0 in
   (* The shadow stack measures the depth of the stack of the engine (see
@@ -418,6 +419,8 @@ let translate_function
                match instr_defs i with
                | Some x -> d := add_slot x !d
                | None -> ());
+           if Addr.Set.mem pc loop_entries
+           then d := snd (through_gc_point !d (live_out ctx live_in pc));
            let succ (pc', _) =
              let d' =
                List.fold_left (Addr.Map.find pc' blocks).params ~init:!d ~f:(fun d x ->
@@ -529,6 +532,11 @@ let translate_function
           translate_tail_call ctx x ~f ~args ~exact
       | None -> (
           translate_body block.body;
+          if ctx.framed && Addr.Set.mem pc loop_entries
+          then (
+            let clear, d = through_gc_point !dirty (live_out ctx live_in pc) in
+            clear_slots clear;
+            dirty := d);
           translate_last ctx traps block.branch;
           match block.branch with
           | Pushtrap (_, _, handler) ->
