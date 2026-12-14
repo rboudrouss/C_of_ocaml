@@ -11,7 +11,7 @@
 (source (github ocsigen/js_of_ocaml))
 (homepage "https://ocsigen.org/js_of_ocaml/latest/js_of_ocaml/overview.html")
 (documentation "https://ocsigen.org/js_of_ocaml/latest/js_of_ocaml/overview.html")
-(license "GPL-2.0-or-later" "LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception")
+(license "LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception")
 
 (package
  (name js_of_ocaml-compiler)
@@ -19,7 +19,7 @@
  (description
   "Js_of_ocaml is a compiler from OCaml bytecode to JavaScript. It makes it possible to run pure OCaml programs in JavaScript environment like browsers and Node.js")
  (depends
-  (ocaml (and (>= 4.13) (< 5.7)))
+  (ocaml (and (>= 4.13) (< 5.8)))
   (num :with-test)
   (ppx_devtools-optcomp (>= 0.1))
   (ppx_devtools-expect (and (>= 0.1) :with-test))
@@ -94,6 +94,8 @@
   (ocaml (>= 4.13))
   (js_of_ocaml-compiler (= :version))
   (js_of_ocaml (= :version))
+  ;; Needed to build the optional worker_lwt_client library
+  (js_of_ocaml-ppx (= :version))
   (ocamlfind (>= 1.5.1))
 ;;(cohttp-lwt-unix (and (>= 6.0.0) :with-test))
   (graphics :with-test)
@@ -155,11 +157,11 @@
   menhirLib
   menhirSdk
   (yojson (>= 2.1))
-  (wax-lib (>= 0.3.0))
-  conf-binaryen)
+  (wax-lib (>= 0.3.0)))
  (depopts
   ocamlfind
-  opam-format)
+  opam-format
+  conf-binaryen)
  (conflicts
   (ocamlfind (< 1.5.1))
   (js_of_ocaml (< 3.0))

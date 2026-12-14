@@ -36,9 +36,13 @@ module Flag : sig
 
   val inline : unit -> bool
 
+  val clone_higher_order : unit -> bool
+
   val share_constant : unit -> bool
 
   val staticeval : unit -> bool
+
+  val cond_propagation : unit -> bool
 
   val effects : unit -> bool
 
@@ -67,6 +71,8 @@ module Flag : sig
   val debuginfo : unit -> bool
 
   val excwrap : unit -> bool
+
+  val exn_sentinel : unit -> bool
 
   val improved_stacktrace : unit -> bool
 
@@ -122,6 +128,8 @@ module Param : sig
 
   val inlining_limit : unit -> int
 
+  val functor_inlining_limit : unit -> int
+
   val tailcall_max_depth : unit -> int
 
   val constant_max_depth : unit -> int
@@ -138,6 +146,8 @@ module Param : sig
 
   (* | TcWhile *)
   val tailcall_optim : unit -> tc
+
+  val clone_higher_order_budget : unit -> int
 
   val lambda_lifting_threshold : unit -> int
 
@@ -167,6 +177,10 @@ type effects_backend =
 val effects : unit -> effects_backend
 
 val set_effects_backend : effects_backend -> unit
+
+val target_env : unit -> Target_env.t
+
+val set_target_env : Target_env.t -> unit
 
 (** {2 Build-time properties of the compiler} *)
 

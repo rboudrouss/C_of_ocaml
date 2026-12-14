@@ -44,6 +44,7 @@ let () =
        var
         runtime = globalThis.jsoo_runtime,
         caml_maybe_attach_backtrace = runtime.caml_maybe_attach_backtrace,
+        caml_raise_exn_with_arg = runtime.caml_raise_exn_with_arg,
         caml_string_of_jsbytes = runtime.caml_string_of_jsbytes;
        function caml_call1(f, a0){
         return (f.l >= 0 ? f.l : f.l = f.length) === 1
@@ -65,8 +66,7 @@ let () =
        function g(param){return caml_call1(x[1], 7);}
        h(x);
        _a_ = [0, caml_string_of_jsbytes("test.ml"), 8, 2];
-       if(10 !== caml_call1(g(), 3))
-        throw caml_maybe_attach_backtrace([0, Assert_failure, _a_], 1);
+       if(10 !== caml_call1(g(), 3)) caml_raise_exn_with_arg(Assert_failure, _a_);
        runtime.caml_register_global([0], "Test");
        return;
       }

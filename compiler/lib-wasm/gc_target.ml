@@ -37,6 +37,8 @@ let double_translation () =
 module Type = struct
   let value = W.Ref { nullable = false; typ = Eq }
 
+  let value_or_exn = W.Ref { nullable = true; typ = Eq }
+
   let block_type =
     register_type "block" (fun () ->
         return
@@ -1575,7 +1577,14 @@ module Math = struct
 
   let power f g = binary "pow" f g
 
-  let fmod f g = binary "fmod" f g
+  let fmod f g =
+    (* Implemented in the runtime, which is faster than calling JavaScript *)
+    let* f' =
+      register_import ~import_module:"env" ~name:"caml_fmod_f64" (Fun (float_func_type 2))
+    in
+    let* f = f in
+    let* g = g in
+    return (W.Call (f', [ f; g ]))
 
   let exp2 x = power (return (W.Const (F64 2.))) x
 end
@@ -1599,8 +1608,8 @@ module Bigarray = struct
     else
       let* le =
         register_import
-          ~import_module:"bindings"
-          ~name:"littleEndian"
+          ~import_module:"js"
+          ~name:"wasm_littleEndian"
           (Global { mut = false; typ = I32 })
       in
       return (W.GlobalGet le)
@@ -1648,12 +1657,14 @@ module Bigarray = struct
     in
     let* little_endian = little_endian () in
     let* f =
+      let wasi = Config.Flag.wasi () in
+      let import_module, name = if wasi then "env", name else "js", "wasm_" ^ name in
       register_import
-        ~import_module:(if Config.Flag.wasi () then "env" else "bindings")
+        ~import_module
         ~name
         (Fun
            { W.params =
-               Ref { nullable = not (Config.Flag.wasi ()); typ = Extern }
+               Ref { nullable = not wasi; typ = Extern }
                :: I32
                :: (if size = 0 then [] else [ I32 ])
            ; result = [ typ ]
@@ -1729,12 +1740,14 @@ module Bigarray = struct
     let* ofs = Arith.(i lsl const (Int32.of_int size)) in
     let* little_endian = little_endian () in
     let* f =
+      let wasi = Config.Flag.wasi () in
+      let import_module, name = if wasi then "env", name else "js", "wasm_" ^ name in
       register_import
-        ~import_module:(if Config.Flag.wasi () then "env" else "bindings")
+        ~import_module
         ~name
         (Fun
            { W.params =
-               Ref { nullable = not (Config.Flag.wasi ()); typ = Extern }
+               Ref { nullable = not wasi; typ = Extern }
                :: I32
                :: typ
                :: (if size = 0 then [] else [ I32 ])
@@ -1894,7 +1907,7 @@ module JavaScript = struct
       name
       args
 
-  let identity ?result arg = call ?result ~import_module:"bindings" "identity" [ arg ]
+  let identity ?result arg = call ?result ~import_module:"js" "wasm_identity" [ arg ]
 
   let from_float e = identity (`F64 e)
 

@@ -1,7 +1,7 @@
 // Js_of_ocaml runtime support
 // http://www.ocsigen.org/js_of_ocaml/
-// Copyright (C) 2020 - Hugo Heuzard
-// Copyright (C) 2020 - Shachar Itzhaky
+// Copyright (C) 2020 Hugo Heuzard
+// Copyright (C) 2020 Shachar Itzhaky
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
@@ -106,15 +106,14 @@ var re_match = (function () {
 
     var accept = function () {
       groups[0].end = pos;
-      var result = new Array(1 + groups.length * 2);
-      result[0] = 0; // tag
+      var result = new Array(1 + groups.length * 2).fill(0); // tag 0
       for (var i = 0; i < groups.length; i++) {
         var g = groups[i];
         if (g.start < 0 || g.end < 0 || g.start > g.end) {
           g.start = g.end = -1;
         }
         result[2 * i + 1] = g.start;
-        result[2 * i + 1 + 1] = g.end;
+        result[2 * i + 2] = g.end;
       }
       return result;
     };
@@ -382,7 +381,7 @@ function re_partial_match(re, s, pos) {
 //Provides: re_replacement_text
 //Requires: caml_jsbytes_of_string, caml_string_of_jsbytes
 //Requires: caml_array_get
-//Requires: caml_failwith
+//Requires: caml_failwith, caml_invalid_argument
 // external re_replacement_text: string -> int array -> string -> string
 function re_replacement_text(repl, groups, orig) {
   var repl = caml_jsbytes_of_string(repl);
@@ -420,6 +419,8 @@ function re_replacement_text(repl, groups, orig) {
           end = caml_array_get(groups, c * 2 + 1);
           if (start === -1)
             caml_failwith("Str.replace: reference to unmatched group");
+          // [orig] may not be the string that was searched
+          if (end > orig.length) caml_invalid_argument("Str.replace_matched");
           res += orig.slice(start, end);
           break;
         default:

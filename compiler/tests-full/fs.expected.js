@@ -13,19 +13,23 @@
    }
   }
   (Object));
-(function(c){
+(function(g){
    "use strict";
-   function a(a, b){
-    if(c.jsoo_create_file)
-     c.jsoo_create_file(a, b);
+   function a(a, b, c){
+    if(g.jsoo_create_file)
+     g.jsoo_create_file(a, b, c);
     else{
-     if(! c.jsoo_fs_tmp) c.jsoo_fs_tmp = [];
-     c.jsoo_fs_tmp.push({name: a, content: b});
+     if(! g.jsoo_fs_tmp) g.jsoo_fs_tmp = [];
+     g.jsoo_fs_tmp.push({name: a, content: b, base64: c});
     }
     return 0;
    }
-   a("/static/file1", "This is file 1");
-   a("/static/dir/file2", "This is file 2");
+   a("/static/file1", "This is file 1", 0);
+   a("/static/dir/file2", "This is file 2", 0);
+   a
+    ("/static/file3",
+     "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8",
+     1);
    return;
   }
   (globalThis));

@@ -30,6 +30,7 @@ type optimized_result =
   ; in_cps : Effects.in_cps
   ; deadcode_sentinel : Code.Var.t
   ; shapes : Shape.t StringMap.t
+  ; raising : Raising_calls.t
   }
 
 let should_export = function
@@ -73,9 +74,9 @@ let specialize_1 (p, info) =
     ~update_def:(fun x expr -> Flow.Info.update_def info x expr)
     p
 
-let specialize_js (p, info) =
+let specialize_js ~named_value_lookups_known (p, info) =
   if debug () then Format.eprintf "Specialize js...@.";
-  Specialize_js.f info p
+  Specialize_js.f ~named_value_lookups_known info p
 
 let specialize_js_once_before p =
   if debug () then Format.eprintf "Specialize js once...@.";
@@ -85,12 +86,28 @@ let specialize_js_once_after p =
   if debug () then Format.eprintf "Specialize js once...@.";
   Specialize_js.f_once_after p
 
-let specialize (p, info) =
+let clone_higher_order (profile : Profile.t) p =
+  (* This is only useful when the global flow analysis keeps track of
+     function parameters, which it does not in fast mode (at -O1) *)
+  match Config.target (), profile with
+  | (`Wasm | `C), (O2 | O3) when Config.Flag.clone_higher_order () ->
+      if debug () then Format.eprintf "Clone higher-order functions...@.";
+      Clone_higher_order.f p
+  | `JavaScript, (O2 | O3)
+    when Config.Flag.clone_higher_order () && Raising_calls.enabled () ->
+      if debug () then Format.eprintf "Clone higher-order functions...@.";
+      Clone_higher_order.f ~cold:(Raising_calls.cold_exceptions p) p
+  | (`Wasm | `C), _ | `JavaScript, _ -> p
+
+let specialize ~named_value_lookups_known (p, info) =
   let p = specialize_1 (p, info) in
-  let p = specialize_js (p, info) in
+  let p = specialize_js ~named_value_lookups_known (p, info) in
   p, info
 
 let eval (p, info) = if Config.Flag.staticeval () then Eval.f info p, info else p, info
+
+let cond_propagation p =
+  if Config.Flag.cond_propagation () then Cond_propagation.f p else p
 
 let flow p =
   if debug () then Format.eprintf "Data flow...@.";
@@ -101,8 +118,6 @@ let phi p =
   Phisimpl.f p
 
 let ( +> ) f g x = g (f x)
-
-let map_fst5 f (x, y, z, t, u) = f x, y, z, t, u
 
 let collects_shapes ~shapes (p : Code.program) =
   if shapes
@@ -122,6 +137,12 @@ let collects_shapes ~shapes (p : Code.program) =
                   match name with
                   | Byte s | Utf (Utf8 s) -> s
                 in
+                shapes := StringMap.add name block !shapes
+            | Code.Let
+                ( _
+                , Prim (Extern ("caml_register_global", _), [ Pv block; Pc (String name) ])
+                ) ->
+                (* Wasm *)
                 shapes := StringMap.add name block !shapes
             | _ -> ()))
       p.blocks;
@@ -237,33 +258,44 @@ let rec loop max name round i (p : 'a) : 'a =
     p')
   else loop max name round (i + 1) p'
 
-let round profile : 'a -> 'a =
+let round ~named_value_lookups_known profile : 'a -> 'a =
   print
   +> tailcall
   +> Ref_unboxing.f
-  +> (flow +> specialize +> eval +> fst)
+  +> (flow +> specialize ~named_value_lookups_known +> eval +> fst)
   +> inline profile
   +> phi
   +> deadcode
 
 (* o1 *)
 
-let o1 =
-  loop 2 "round" (round Profile.O1) 1 +> (flow +> specialize +> eval +> fst) +> print
+let o1 ~named_value_lookups_known =
+  loop 2 "round" (round ~named_value_lookups_known Profile.O1) 1
+  +> (flow +> specialize ~named_value_lookups_known +> eval +> fst)
+  +> print
 
 (* o2 *)
 
-let o2 = loop 10 "round" (round Profile.O2) 1 +> print
+let o2 ~named_value_lookups_known =
+  loop 10 "round" (round ~named_value_lookups_known Profile.O2) 1 +> print
 
 (* o3 *)
 
-let o3 = loop 30 "round" (round Profile.O3) 1 +> print
+let o3 ~named_value_lookups_known =
+  loop 30 "round" (round ~named_value_lookups_known Profile.O3) 1 +> print
 
 let generate
     ~exported_runtime
     ~wrap_with_fun
     ~warn_on_unhandled_effect
-    { program; variable_uses; trampolined_calls; deadcode_sentinel; in_cps; shapes = _ } =
+    { program
+    ; variable_uses
+    ; trampolined_calls
+    ; deadcode_sentinel
+    ; in_cps
+    ; shapes = _
+    ; raising
+    } =
   if times () then Format.eprintf "Start Generation...@.";
   let should_export = should_export wrap_with_fun in
   Generate.f
@@ -272,6 +304,7 @@ let generate
     ~live_vars:variable_uses
     ~trampolined_calls
     ~in_cps
+    ~raising
     ~should_export
     ~warn_on_unhandled_effect
     ~deadcode_sentinel
@@ -440,6 +473,15 @@ let link' ~export_runtime ~standalone ~link (js : Javascript.statement_list) :
               List.map all ~f:(fun name ->
                   let name = Utf8_string.of_string_exn name in
                   Property (PNI name, EVar (ident name)))
+              (* Separately compiled units are compiled without the runtime
+                 files given to [build-runtime], so they refer to the
+                 primitives defined in these files by the name used in the
+                 OCaml code, which can be an alias. The builtin aliases
+                 are resolved at compile time. *)
+              @ List.map (Linker.user_aliases linkinfos) ~f:(fun (alias, name) ->
+                  Property
+                    ( PNI (Utf8_string.of_string_exn alias)
+                    , EVar (ident (Utf8_string.of_string_exn name)) ))
             in
             (if standalone
              then
@@ -723,19 +765,31 @@ let link_and_pack ?(standalone = true) ?(wrap_with_fun = `Iife) ?(link = `No) p 
   |> pack ~wrap_with_fun ~standalone
   |> check_js
 
-let optimize ~shapes ~profile ~keep_flow_data p =
+let optimize ~shapes ~profile ~keep_flow_data ~named_value_lookups_known p =
+  let exn_sentinel = Raising_calls.enabled () in
   let deadcode_sentinel =
     (* If deadcode is disabled, this field is just fresh variable *)
     Code.Var.fresh_n "dummy"
   in
   let opt =
     Specialize.switches
+    +> cond_propagation
     +> specialize_js_once_before
     +> (match (profile : Profile.t) with
-      | O1 -> o1
-      | O2 -> o2
-      | O3 -> o3)
+      | O1 -> o1 ~named_value_lookups_known
+      | O2 -> o2 ~named_value_lookups_known
+      | O3 -> o3 ~named_value_lookups_known)
     +> specialize_js_once_after
+    +> clone_higher_order profile
+    (* Second run of [cond_propagation], for the opportunities exposed by the
+       optimization rounds. For JavaScript, it comes just before the last dead
+       code elimination (see below). For Wasm and C, it must come before
+       [effects_and_exact_calls]: these backends reuse the flow information
+       computed there, which knows nothing about the variables this pass
+       introduces. *)
+    +> (match Config.target () with
+      | `Wasm | `C -> cond_propagation
+      | `JavaScript -> Fun.id)
     +> (fun p ->
     match Config.target () with
     | `C when Config.Flag.tuple_args () -> Tuple_args.f p
@@ -748,28 +802,103 @@ let optimize ~shapes ~profile ~keep_flow_data p =
     match Config.target () with
     | `C when Config.Flag.loop_reentry () -> Loop_reentry.f p
     | `C | `JavaScript | `Wasm -> p)
-    +> effects_and_exact_calls ~keep_flow_data ~deadcode_sentinel ~shapes profile
-    +> map_fst5
-         (match Config.target (), Config.effects () with
-         | `JavaScript, (`Disabled | `Double_translation) -> Generate_closure.f
-         | `JavaScript, `Cps
-         | (`Wasm | `C), (`Disabled | `Jspi | `Cps | `Double_translation | `Native) ->
-             Fun.id
-         | `JavaScript, (`Jspi | `Native) -> assert false)
-    +> map_fst5 deadcode'
+    +> effects_and_exact_calls
+         ~keep_flow_data:(keep_flow_data || exn_sentinel)
+         ~deadcode_sentinel
+         ~shapes
+         profile
   in
   if times () then Format.eprintf "Start Optimizing...@.";
   let t = Timer.make () in
-  let (program, variable_uses), trampolined_calls, in_cps, global_flow_info, shapes =
-    opt p
+  let p, trampolined_calls, in_cps, global_flow_info, shapes = opt p in
+  let p, raising =
+    match Config.target (), Config.effects () with
+    | `JavaScript, `Disabled ->
+        (* Run [Raising_calls] before [Generate_closure], while
+           [global_flow_info] is still up to date. [caml_trampoline]
+           propagates [caml_exn_sentinel] as is, so mutually recursive
+           tail-call groups rewritten into trampolines still signal
+           exceptions via the sentinel. *)
+        let p, raising =
+          if exn_sentinel
+          then
+            let info =
+              match global_flow_info with
+              | Some (_, info) -> info
+              | None -> assert false
+            in
+            Raising_calls.f ~in_cps ~trampolined_calls p info
+          else p, Raising_calls.empty
+        in
+        let raising_funcs = ref raising.raising_funcs in
+        let p =
+          Generate_closure.f
+            ~trampolined_calls
+            ~on_split:(fun f new_f ->
+              if Code.Var.Set.mem f !raising_funcs
+              then
+                raising_funcs :=
+                  Code.Var.Set.add new_f (Code.Var.Set.remove f !raising_funcs))
+            p
+        in
+        p, { raising with raising_funcs = !raising_funcs }
+    | `JavaScript, (`Cps | `Double_translation) ->
+        let p =
+          match Config.effects () with
+          | `Double_translation -> Generate_closure.f ~trampolined_calls p
+          | `Cps -> p
+          | `Disabled | `Jspi | `Native -> assert false
+        in
+        let p, raising =
+          if exn_sentinel
+          then
+            (* With effects, the flow information is computed again on
+               the transformed program (as for Wasm, see
+               [optimize_for_wasm]), in fast mode at -O1, as without
+               effects *)
+            let cps_calls =
+              match Config.effects () with
+              | `Double_translation -> in_cps
+              | `Disabled | `Cps | `Jspi | `Native -> Code.Var.Set.empty
+            in
+            let fast =
+              match profile with
+              | Profile.O1 -> true
+              | O2 | O3 -> false
+            in
+            let info = snd (Global_flow.f ~cps_calls ~fast p) in
+            Raising_calls.f ~in_cps ~trampolined_calls p info
+          else p, Raising_calls.empty
+        in
+        p, raising
+    | (`Wasm | `C), (`Disabled | `Jspi | `Cps | `Double_translation | `Native) ->
+        p, Raising_calls.empty
+    | `JavaScript, (`Jspi | `Native) -> assert false
   in
+  let p =
+    (* [Raising_calls] is not affected: this only substitutes a fresh
+       variable, bound to a constant, for some uses of a tested variable *)
+    match Config.target () with
+    | `JavaScript -> cond_propagation p
+    | `Wasm | `C -> p
+  in
+  let program, variable_uses = deadcode' p in
   let () = if times () then Format.eprintf " optimizations : %a@." Timer.print t in
-  ( { program; variable_uses; trampolined_calls; in_cps; deadcode_sentinel; shapes }
-  , global_flow_info )
+  ( { program
+    ; variable_uses
+    ; trampolined_calls
+    ; in_cps
+    ; deadcode_sentinel
+    ; shapes
+    ; raising
+    }
+  , if keep_flow_data then global_flow_info else None )
 
 let optimize_for_wasm ~shapes ~profile p =
   let optimized_code, global_flow_data =
-    optimize ~shapes ~profile ~keep_flow_data:true p
+    (* The lookups performed by the Wasm runtime are not known, and
+       separately compiled units may be linked with stubs not seen here. *)
+    optimize ~shapes ~profile ~keep_flow_data:true ~named_value_lookups_known:false p
   in
   ( optimized_code
   , match global_flow_data with
@@ -784,8 +913,19 @@ let optimize_for_wasm ~shapes ~profile p =
         in
         Global_flow.f ~cps_calls ~fast:false optimized_code.program )
 
-let full ~standalone ~wrap_with_fun ~shapes ~profile ~link ~source_map ~formatter p =
-  let optimized_code, _ = optimize ~shapes ~profile ~keep_flow_data:false p in
+let full
+    ~standalone
+    ~wrap_with_fun
+    ~shapes
+    ~profile
+    ~link
+    ~named_value_lookups_known
+    ~source_map
+    ~formatter
+    p =
+  let optimized_code, _ =
+    optimize ~shapes ~profile ~keep_flow_data:false ~named_value_lookups_known p
+  in
   let exported_runtime = not standalone in
   let emit formatter =
     generate ~exported_runtime ~wrap_with_fun ~warn_on_unhandled_effect:standalone
@@ -807,7 +947,16 @@ let full ~standalone ~wrap_with_fun ~shapes ~profile ~link ~source_map ~formatte
 
 let full_no_source_map ~formatter ~shapes ~standalone ~wrap_with_fun ~profile ~link p =
   let (_ : Source_map.info * _) =
-    full ~shapes ~standalone ~wrap_with_fun ~profile ~link ~source_map:false ~formatter p
+    full
+      ~shapes
+      ~standalone
+      ~wrap_with_fun
+      ~profile
+      ~link
+      ~named_value_lookups_known:false
+      ~source_map:false
+      ~formatter
+      p
   in
   ()
 
@@ -816,11 +965,21 @@ let f
     ?(wrap_with_fun = `Iife)
     ?(profile = Profile.O1)
     ?(shapes = false)
+    ?(named_value_lookups_known = false)
     ~link
     ~source_map
     ~formatter
     p =
-  full ~standalone ~wrap_with_fun ~shapes ~profile ~link ~source_map ~formatter p
+  full
+    ~standalone
+    ~wrap_with_fun
+    ~shapes
+    ~profile
+    ~link
+    ~named_value_lookups_known
+    ~source_map
+    ~formatter
+    p
 
 let f'
     ?(standalone = true)

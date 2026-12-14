@@ -39,6 +39,11 @@ uses the full 32-bit range.
 - Arithmetic behaves slightly differently at the boundaries
 - [max_int] and [min_int] have different values than native OCaml
 
+JavaScript primitives that return an [int] (or an [int32] or [nativeint]) must
+not return [-0]: [Marshal] writes [-0] as the float [-0.]. Ending the
+computation in [| 0] (for example [(x % y) | 0]) or using [Math.imul] ensures
+this.
+
 {1:floats Floats}
 
 OCaml floats are JavaScript numbers directly.
@@ -47,9 +52,6 @@ OCaml floats are JavaScript numbers directly.
 - Better performance for float-heavy code
 - Polymorphic hash and comparison may give different results than native
 - Marshalled floats cannot be unmarshalled by the native OCaml runtime
-
-{b Rounding difference}: JavaScript rounds ties away from zero, while native
-OCaml (libc) rounds ties to even.
 
 {1:booleans Booleans}
 

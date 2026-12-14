@@ -28,7 +28,7 @@ let stats = Debug.find "stats"
 
 let debug_stats = Debug.find "stats-debug"
 
-let specialize_instr opt_count ~target info i =
+let specialize_instr opt_count ~target ~named_value_lookups_known info i =
   match i, target with
   | Let (x, Prim (Extern ("caml_format_int", _), [ y; z ])), `JavaScript -> (
       (* We can implement the special case where the format string is "%s" in JavaScript
@@ -47,6 +47,17 @@ let specialize_instr opt_count ~target info i =
           incr opt_count;
           Let (x, Constant (String (Targetint.to_string i)))
       | None -> i)
+  | ( Let (x, Prim (Extern (("caml_make_vect" | "caml_array_make"), _), [ y; z ]))
+    , `JavaScript ) -> (
+      (* Allocate float arrays with double elements from the start: with V8,
+         storing a float into an array of small integers requires converting
+         (and copying) the whole array. *)
+      let eq e1 e2 = Option.value ~default:false (Constant.ocaml_equal e1 e2) in
+      match the_const_of ~eq info z with
+      | Some (Float _) ->
+          incr opt_count;
+          Let (x, Prim (Extern ("caml_array_make_float", None), [ y; z ]))
+      | _ -> i)
   (* inline the String constant argument so that generate.ml can attempt to parse it *)
   | ( Let
         ( x
@@ -63,10 +74,12 @@ let specialize_instr opt_count ~target info i =
     , (`JavaScript | `Wasm) ) -> (
       (* Not with C: the OCaml runtime and C stubs look up named values *)
       match the_string_of info y with
-      | Some s when Primitive.need_named_value s ->
+      | Some s when Primitive.need_named_value s || not named_value_lookups_known ->
           incr opt_count;
           Let (x, Prim (Extern (prim, None), [ Pc (String s); z ]))
       | Some _ ->
+          (* The name is never looked up: the registration can be
+             removed. *)
           incr opt_count;
           Let (x, Constant (Int Targetint.zero))
       | None -> i)
@@ -353,7 +366,7 @@ let make_vect x y constant acc =
   :: Let (c, Constant constant)
   :: acc
 
-let specialize_instrs ~target opt_count info l =
+let specialize_instrs ~target ~named_value_lookups_known opt_count info l =
   let rec aux info checks l acc =
     match l with
     | [] -> List.rev acc
@@ -507,12 +520,14 @@ let specialize_instrs ~target opt_count info l =
             incr opt_count;
             aux info checks r (make_vect x y (Float32 0L) acc)
         | _ ->
-            let i = specialize_instr ~target opt_count info i in
+            let i =
+              specialize_instr ~target ~named_value_lookups_known opt_count info i
+            in
             aux info checks r (i :: acc))
   in
   aux info [] l []
 
-let specialize_all_instrs ~target opt_count info p =
+let specialize_all_instrs ~target ~named_value_lookups_known opt_count info p =
   let blocks =
     Addr.Map.map
       (fun block ->
@@ -520,6 +535,7 @@ let specialize_all_instrs ~target opt_count info p =
           Code.body =
             specialize_instrs
               ~target
+              ~named_value_lookups_known
               opt_count
               info
               (specialize_string_concat opt_count block.body)
@@ -530,12 +546,19 @@ let specialize_all_instrs ~target opt_count info p =
 
 (****)
 
-let f info p =
+let f ~named_value_lookups_known info p =
   Code.invariant p;
   let previous_p = p in
   let t = Timer.make () in
   let opt_count = ref 0 in
-  let p = specialize_all_instrs ~target:(Config.target ()) opt_count info p in
+  let p =
+    specialize_all_instrs
+      ~target:(Config.target ())
+      ~named_value_lookups_known
+      opt_count
+      info
+      p
+  in
   if times () then Format.eprintf "  specialize_js: %a@." Timer.print t;
   if stats () then Format.eprintf "Stats - specialize_js: %d@." !opt_count;
   if debug_stats ()

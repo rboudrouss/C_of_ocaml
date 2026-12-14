@@ -374,6 +374,15 @@ let prim_type ~st ~approx prim hint args =
       | [ (Bot | Int (Ref | Normalized)); (Bot | Int (Ref | Normalized)) ] ->
           Int Normalized
       | _ -> Int Unnormalized)
+  | "%int_lsr" -> (
+      (* The result is nonnegative, hence normalized, except when the
+         shift amount is 0 (modulo 32): a negative integer is then returned
+         with its sign bit cleared *)
+      match args with
+      | [ _; Pc (Int k) ]
+        when Targetint.compare k Targetint.zero > 0
+             && Targetint.compare k (Targetint.of_int_exn 32) < 0 -> Int Normalized
+      | _ -> Int Unnormalized)
   | "caml_ba_create" -> (
       match args with
       | [ Pc (Int kind); Pc (Int layout); _ ] ->
@@ -442,32 +451,24 @@ let propagate st approx x : Domain.t =
       | Prim
           ( Extern
               (("caml_check_bound" | "caml_check_bound_float" | "caml_check_bound_gen"), _)
-          , [ Pv y; _ ] ) -> Var.Tbl.get approx y
+          , [ Pv y; _ ] ) -> (
+          (* The primitive returns the array, which is a value. It is an
+             integer or a number only on a dead path. *)
+          match Var.Tbl.get approx y with
+          | Int _ | Number _ -> Top
+          | (Top | Tuple _ | Bigarray _ | Null | Bot) as t -> t)
       | Prim ((Array_get _ | Extern ("caml_array_unsafe_get", _)), [ Pv y; _ ]) -> (
-          match Var.Tbl.get st.global_flow_info.info_approximation y with
-          | Values { known; others } ->
-              Domain.join_set
-                ~others
-                (fun z ->
-                  match st.global_flow_state.defs.(Var.idx z) with
-                  | Expr (Block (_, lst, _, _, _)) ->
-                      let m =
-                        match st.global_flow_state.mutable_fields.(Var.idx z) with
-                        | No_field -> false
-                        | Some_fields _ | All_fields -> true
-                      in
-                      if m
-                      then Top
-                      else
-                        Domain.box
-                          (Array.fold_left
-                             ~f:(fun acc t -> Domain.join (Var.Tbl.get approx t) acc)
-                             ~init:Domain.bot
-                             lst)
-                  | Expr (Closure _) -> Bot
-                  | Phi _ | Expr _ -> assert false)
-                known
-          | Top -> Top)
+          (* A constant block can be read as an array: the compiler
+             passes the method names of a class to CamlinternalOO as
+             constant blocks. The global flow analysis does not track
+             constants (their approximation is empty), but their type is
+             part of the type of [y]. *)
+          match Var.Tbl.get approx y with
+          | Tuple t ->
+              Domain.box
+                (Array.fold_left ~f:(fun acc t -> Domain.join t acc) ~init:Domain.bot t)
+          | Bot -> Domain.bot
+          | _ -> Top)
       | Prim (Array_get _, _) -> Top
       | Prim ((Vectlength _ | Not | IsInt _ | Eq _ | Neq _ | Lt | Le | Ult), _) ->
           Int Normalized

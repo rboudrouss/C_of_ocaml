@@ -60,49 +60,56 @@
       (func $caml_sys_resolve_path (param (ref eq)) (result i32 i32 i32)))
 )
 (@else
-   (import "bindings" "open"
-      (func $open_fn (param externref) (param i32) (param i32) (result i32)))
-   (import "bindings" "close" (func $close (param i32)))
-   (import "bindings" "write"
+   ;; The virtual-filesystem tables live in the runtime.js closure; the file
+   ;; operations that consult them (open, close, read, file_size) take the vfs
+   ;; object as an extra first parameter, passed via the $vfs global.
+   (import "bindings" "vfs" (global $vfs (ref extern)))
+   (import "js" "wasm_open"
+      (func $open_fn
+         (param (ref extern)) (param externref) (param i32) (param i32)
+         (result i32)))
+   (import "js" "wasm_close" (func $close (param (ref extern)) (param i32)))
+   (import "js" "wasm_write"
       (func $write
          (param i32) (param (ref extern)) (param i32) (param i32) (param i64)
          (result i32)))
-   (import "bindings" "write"
+   (import "js" "wasm_write"
       (func $write'
          (param i32) (param (ref extern)) (param i32) (param i32)
          (param nullexternref) (result i32)))
-   (import "bindings" "read"
+   (import "js" "wasm_read"
       (func $read
-         (param i32) (param (ref extern)) (param i32) (param i32) (param i64)
-         (result i32)))
-   (import "bindings" "read"
+         (param (ref extern)) (param i32) (param (ref extern)) (param i32)
+         (param i32) (param i64) (result i32)))
+   (import "js" "wasm_read"
       (func $read'
-         (param i32) (param (ref extern)) (param i32) (param i32)
-         (param nullexternref) (result i32)))
-   (import "bindings" "file_size" (func $file_size (param i32) (result i64)))
-   (import "bindings" "register_channel"
+         (param (ref extern)) (param i32) (param (ref extern)) (param i32)
+         (param i32) (param nullexternref) (result i32)))
+   (import "js" "wasm_file_size"
+      (func $file_size_js (param (ref extern)) (param i32) (result i64)))
+   (import "js" "wasm_register_channel"
       (func $register_channel (param (ref eq))))
-   (import "bindings" "unregister_channel"
+   (import "js" "wasm_unregister_channel"
       (func $unregister_channel (param (ref eq))))
-   (import "bindings" "channel_list" (func $channel_list (result externref)))
+   (import "js" "wasm_channel_list" (func $channel_list (result externref)))
    (import "jslib" "caml_js_fun_call"
       (func $caml_js_fun_call
          (param (ref eq)) (param (ref eq)) (result (ref eq))))
    (import "jslib" "caml_jsbytes_of_string"
       (func $caml_jsbytes_of_string (param (ref eq)) (result (ref eq))))
-   (import "bindings" "ta_new" (func $ta_new (param i32) (result (ref extern))))
-   (import "bindings" "ta_copy"
+   (import "js" "wasm_ta_new" (func $ta_new (param i32) (result (ref extern))))
+   (import "js" "wasm_ta_copy"
       (func $ta_copy (param (ref extern)) (param i32) (param i32) (param i32)))
-   (import "bindings" "ta_subarray"
+   (import "js" "wasm_ta_subarray"
       (func $ta_subarray
          (param (ref extern)) (param i32) (param i32) (result (ref extern))))
-   (import "bindings" "ta_set"
+   (import "js" "wasm_ta_set"
       (func $ta_set (param (ref extern)) (param (ref extern)) (param i32)))
-   (import "bindings" "dv_make"
+   (import "js" "wasm_dv_make"
       (func $dv_make (param (ref extern)) (result (ref extern))))
-   (import "bindings" "dv_get_ui8"
+   (import "js" "wasm_dv_get_ui8"
       (func $dv_get_ui8 (param externref i32) (result i32)))
-   (import "bindings" "dv_set_i8"
+   (import "js" "wasm_dv_set_i8"
       (func $dv_set_i8 (param externref i32 i32)))
    (import "sys" "caml_handle_sys_error"
       (func $caml_handle_sys_error (param externref)))
@@ -282,14 +289,14 @@
       (i64.const 0))
 )
 (@else
-   (import "bindings" "map_new" (func $map_new (result (ref extern))))
-   (import "bindings" "map_get"
+   (import "js" "wasm_map_new" (func $map_new (result (ref extern))))
+   (import "js" "wasm_map_get"
       (func $map_get
          (param (ref extern)) (param i32) (result (ref null $fd_offset))))
-   (import "bindings" "map_set"
+   (import "js" "wasm_map_set"
       (func $map_set
          (param (ref extern)) (param i32) (param (ref $fd_offset))))
-   (import "bindings" "map_delete"
+   (import "js" "wasm_map_delete"
       (func $map_delete (param (ref extern)) (param i32)))
 
    (func $ta_blit_from_buffer
@@ -310,6 +317,11 @@
          (call $ta_subarray (local.get $ta) (local.get $i)
             (i32.add (local.get $i) (local.get $len)))
          (local.get $j)))
+
+   ;; file_size consults the vfs; wrap it so its callers, some of which are
+   ;; shared with the WASI backend, keep passing just the fd.
+   (func $file_size (param $fd i32) (result i64)
+      (call $file_size_js (global.get $vfs) (local.get $fd)))
 ))
 
    (type $block (array (mut (ref eq))))
@@ -366,6 +378,20 @@
             (field $unbuffered (mut i32))
             (field $output (mut (ref null eq)))
             (field $refill (mut (ref null eq))))))
+
+(@if (not $wasi)
+(@then
+   ;; The custom output of a channel (see caml_ml_set_channel_output): the
+   ;; JavaScript function, with the function that passes it the buffered
+   ;; data. Calling the latter through a reference keeps it, and what it
+   ;; uses, out of the programs that never set a custom output.
+   (type $custom_output_fn
+      (func (param (ref $channel)) (param (ref eq)) (param i32)))
+   (type $custom_output
+      (struct
+         (field $write (ref $custom_output_fn))
+         (field $output (ref eq))))
+))
 
    (type $fd_offset
       (struct
@@ -515,7 +541,7 @@
       (try
          (do
             (local.set $fd
-               (call $open_fn
+               (call $open_fn (global.get $vfs)
                   (call $js_of_value
                      (call $caml_jsstring_of_string (local.get $path)))
                   (local.get $flags)
@@ -547,7 +573,7 @@
       (call $release_fd_offset (local.get $fd))
       (try
          (do
-            (call $close (local.get $fd)))
+            (call $close (global.get $vfs) (local.get $fd)))
          (catch $javascript_exception
             (call $caml_handle_sys_error)))
       (ref.i31 (i32.const 0)))
@@ -583,8 +609,25 @@
       (param $ch (ref eq)) (param $output (ref eq)) (result (ref eq))
       (struct.set $channel $output
          (ref.cast (ref $channel) (local.get $ch))
-         (local.get $output))
+         (struct.new $custom_output
+            (ref.func $write_custom_output) (local.get $output)))
       (ref.i31 (i32.const 0)))
+
+   ;; Pass the first $len bytes of the channel buffer to the custom output
+   ;; function $output, as a JavaScript byte string
+   (func $write_custom_output
+      (param $ch (ref $channel)) (param $output (ref eq)) (param $len i32)
+      (local $tmp (ref $bytes))
+      (local.set $tmp (array.new $bytes (i32.const 0) (local.get $len)))
+      (call $caml_blit_dataview_to_bytes
+         (struct.get $channel $buffer_view (local.get $ch))
+         (i32.const 0)
+         (local.get $tmp) (i32.const 0) (local.get $len))
+      (drop (call $caml_js_fun_call
+         (local.get $output)
+         (array.new_fixed $block 2
+            (ref.i31 (i32.const 0))
+            (call $caml_jsbytes_of_string (local.get $tmp))))))
 
    (func (export "caml_ml_set_channel_refill")
       (param $ch (ref eq)) (param $refill (ref eq)) (result (ref eq))
@@ -710,7 +753,7 @@
 (@else
             (try
                (do
-                  (call $close (local.get $fd)))
+                  (call $close (global.get $vfs) (local.get $fd)))
                (catch $javascript_exception
                   ;; ignore exception
                   (drop)))
@@ -772,14 +815,14 @@
                (if (result i32)
                    (struct.get $fd_offset $seeked (local.get $fd_offset))
                   (then
-                     (call $read
+                     (call $read (global.get $vfs)
                         (local.get $fd)
                         (struct.get $channel $buffer (local.get $ch))
                         (local.get $pos)
                         (local.get $len)
                         (local.get $offset)))
                   (else
-                     (call $read'
+                     (call $read' (global.get $vfs)
                         (local.get $fd)
                         (struct.get $channel $buffer (local.get $ch))
                         (local.get $pos)
@@ -1370,7 +1413,7 @@
       (local $curr i32) (local $written i32) (local $fd i32)
       (local $fd_offset (ref $fd_offset))
       (local $offset i64) (local $buf (ref extern))
-      (local $tmp (ref $bytes))
+      (local $output (ref $custom_output))
       (local.set $curr (struct.get $channel $curr (local.get $ch)))
       (if (i32.gt_u (local.get $curr) (i32.const 0))
          (then
@@ -1426,18 +1469,14 @@
                   (struct.set $channel $curr (local.get $ch)
                      (local.get $curr)))
                (else
-                  (local.set $tmp
-                     (array.new $bytes (i32.const 0) (local.get $curr)))
-                  (call $caml_blit_dataview_to_bytes
-                     (struct.get $channel $buffer_view (local.get $ch))
-                     (i32.const 0)
-                     (local.get $tmp) (i32.const 0) (local.get $curr))
-                  (drop (call $caml_js_fun_call
-                     (ref.as_non_null
-                        (struct.get $channel $output (local.get $ch)))
-                     (array.new_fixed $block 2
-                        (ref.i31 (i32.const 0))
-                        (call $caml_jsbytes_of_string (local.get $tmp)))))
+                  (local.set $output
+                     (ref.cast (ref $custom_output)
+                        (struct.get $channel $output (local.get $ch))))
+                  (call_ref $custom_output_fn
+                     (local.get $ch)
+                     (struct.get $custom_output $output (local.get $output))
+                     (local.get $curr)
+                     (struct.get $custom_output $write (local.get $output)))
                   (struct.set $channel $curr (local.get $ch) (i32.const 0))
                   (local.set $curr (i32.const 0))))))
       (i32.eqz (local.get $curr)))

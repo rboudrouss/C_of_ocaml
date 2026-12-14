@@ -90,6 +90,7 @@ Unused
 -------
 
 From +array.js:
+caml_array_make_float
 caml_check_bound
 
 From +bigarray.js:
@@ -108,6 +109,12 @@ caml_hash_mix_bigstring
 
 From +effect.js:
 jsoo_effect_not_supported
+
+From +fail.js:
+caml_raise_exn
+caml_raise_exn_notrace
+caml_raise_exn_with_arg
+caml_reraise_exn
 
 From +fs.js:
 caml_ba_map_file
@@ -171,12 +178,21 @@ caml_gr_yc
 From +hash.js:
 caml_hash_mix_int64
 
+From +int64.js:
+caml_int64_is_negative
+caml_int64_is_zero
+
 From +ints.js:
 caml_div
 caml_mod
 
 From +jslib.js:
+caml_exn_sentinel
 caml_is_js
+caml_pending_exn
+caml_raise_pending_exn
+caml_raise_sentinel
+caml_take_exn
 caml_trampoline
 caml_trampoline_return
 

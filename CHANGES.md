@@ -1,22 +1,225 @@
 # dev
 
 ## Features/Changes
+
+### OCaml versions
+* Compiler/JS: with OCaml 5.6 bytecode hints, access bigarrays of known kind
+  and layout directly (#2628)
+* Compiler/JS: with OCaml 5.6 bytecode hints, compare int64 values with
+  dedicated primitives rather than the polymorphic comparison (#2628)
+* Runtime: support `Unix.O_NOFOLLOW` (OCaml 5.7). It made `Unix.openfile`
+  trap with Wasm and was silently ignored with JS; where the flag is not
+  available (QuickJS, node on Windows, WASI), `Unix.openfile` now raises
+  `EINVAL` like native OCaml on Windows
+
+### Compiler
+* Compiler: split switches with more than 256 cases (instead of 60), or whose
+  case values span more than 1000, which the JavaScriptCore interpreter
+  compiles to a sequence of tests (#2612)
+* Compiler: name variables in a more regular order, which compresses better
+  (#2598)
+* Compiler/Runtime: files embedded by `build-fs`, `jsoo_mkcmis`, `--file` and
+  `--ofs` pass large binary contents in base64, decoded by the runtime;
+  `jsoo_create_file` (and a user-defined `globalThis.jsoo_create_file`) takes
+  a third argument, set when the content is base64. Such files need a runtime
+  at least as recent (#2620)
+* Compiler: call known functions stored in blocks (module fields, records
+  of closures) as `M[i](x)` rather than `M[i].call(null, x)`, which
+  prevented V8 from inlining them (#2613)
+* Compiler: evaluate a pure expression in the branch of a conditional or
+  switch that uses it, rather than before the conditional. In particular,
+  the increment of a `for` loop counter no longer needs a temporary (#2534)
+* Compiler: propagate the value of the variable tested by a conditional into
+  the branch where it is known (#2545)
+* Compiler/JS: raise exceptions by calling a runtime function which performs
+  the `throw`, rather than with an inline `throw`: on V8, raising an
+  exception gets cheaper, especially in large functions (#2539)
+* Compiler/JS: functions called under an exception handler signal exceptions
+  by returning a sentinel value rather than throwing (#2582)
+* Compiler: use much less memory when reading debug information (variable
+  names, source maps): the typing environments attached to debug events are
+  dropped as soon as they have been read, and only the parts of the events
+  that are used are kept (#2680, #2681)
+* Compiler: simplify inlined function bodies using the known arguments,
+  so that more inlining happens in the first optimization rounds (#2569)
+
+### Effects
+* Compiler/Wasm: support `--effects=double-translation` (#2443)
+
+### Wasm
 * Compiler/Wasm: link with our own linker, which also removes dead code,
   instead of wasm-merge and wasm-metadce: faster compilation (#2506)
 * Compiler/Wasm: split the huge toplevel function of large programs into
   smaller functions, which are faster to optimize (#2423)
-* Compiler/Wasm: support `--effects=double-translation` (#2443)
-* Runtime: fast path for immediates in polymorphic comparisons (#????)
 * Compiler/Wasm: preprocess, validate and assemble the runtime files with Wax
   (new `wax-lib` dependency); remove `wasm_of_ocaml preprocess` (#2373)
 * Compiler/Wasm: faster calls to JavaScript: JavaScript values are
   represented as externref, floats, integers and booleans are passed as
   f64 and i32, and the conversions of short strings are cached (#2563)
 * Compiler/Wasm: skip wasm-opt at --opt 1 (#2238)
+* Compiler/Wasm: `wasm_of_ocaml link` accepts `--file`, so that files can be
+  embedded in programs built with separate compilation (#2653)
+* Compiler/Wasm: functions called under an exception handler signal an
+  exception by returning null rather than throwing, which is much cheaper (#2098)
+* Compiler/Wasm: at -O2 and -O3, clone higher-order functions for each
+  combination of known functions they are passed, when one of them may raise,
+  so that calls to these functions become direct calls (#2098)
+* Compiler/Wasm: raising functions which can also be called through a closure
+  return null too when called directly, using a wrapper otherwise (#2098)
+* Compiler/Wasm: require Binaryen 120 (#2580)
+* Compiler/Wasm: Binaryen is now optional; without `wasm-opt`, the generated
+  code is not optimized and a `missing-wasm-opt` warning is emitted (#2571)
+* Compiler/Wasm: pass the arguments and result of `Float.fma` unboxed (#2632)
+* Compiler/Wasm: at -O2 and -O3, functor-like functions called more than once
+  are inlined only below a size limit (`functor-inlining-limit`) (#XXXX)
+* Compiler/JS: use an exit test at the start of a loop as the condition of
+  the loop (`while(c){...}` rather than `for(;;){if(!c) break; ...}`)
+  (#2667, #2672)
+* Runtime/Wasm: compute `mod_float` in Wasm rather than calling JavaScript (#2629)
+* Runtime/Wasm: parse short decimal floats without calling JavaScript (#2631)
+* Runtime/Wasm: faster decimal formatting of integers (#2631)
+* Runtime/Wasm: format integers in base 8 and 16 with shifts rather than
+  divisions (#2640)
+* Runtime/Wasm: move most primitives out of `runtime.js` into JavaScript
+  runtime fragments, which are linked only when used (#2685, #2692)
+* Compiler/Wasm: `--target-env={isomorphic,browser,nodejs}`; with `browser` or
+  `nodejs`, the loader does not detect the environment (#2684)
+* Compiler: the target environment is part of the build configuration, so
+  that dune passes it on when building the runtime (#2684)
+
+### Runtime
+* Runtime: int64, bigarray and nat values are one field smaller:
+  `caml_custom` is on the prototype of their class (#2690)
+* Runtime: fast path for immediates in polymorphic comparisons (#2567)
+* Runtime: faster 16-, 32- and 64-bit reads and writes on bytes (#2608)
+* Runtime: faster hashing of strings: a single pass, without first scanning
+  the string with a regular expression (#2610, #2649)
+* Runtime: faster `Float.fma` when the result is subnormal (#2632)
+* Runtime: faster float formatting; the Wasm runtime formats floats with a
+  short exact decimal expansion (integers, ...) without calling JavaScript (#2631)
+* Runtime/JS: faster `Float.next_after`, `Float.succ` and `Float.pred` (#2638)
+* Runtime/JS: much faster int64 division, formatting and parsing (#2640)
+* Runtime/JS: much faster Random (#2630)
+* Runtime/Wasm: like the JavaScript runtime, outside of node, read the
+  command line from `globalThis.scriptArgs` if it is defined, so that e.g. a
+  page can pass arguments to a program (#2644)
+* Runtime/Wasm: like the JavaScript runtime, `exit` calls `globalThis.quit`
+  with the exit code if it is defined, so that e.g. a page knows when a
+  program terminated (#2645)
+
+### Misc
+* Misc: the opam packages are licensed under the LGPL-2.1-or-later with OCaml
+  linking exception only (the GPL-2.0-or-later was listed by mistake); add
+  missing license headers
 
 ## Bug fixes
+
+### Compiler
+* Compiler: fix the free variables of JavaScript code using a computed key
+  in a binding pattern (`var { [key]: x } = obj`). When minifying, another
+  variable could be given the name of the variable used as key (#2691)
+* Compiler: keep `Callback.register` calls for names only looked up by Wasm stubs,
+  by stubs linked after separate compilation or by code loaded later (#2682)
+* Compiler: fix the negation of a comparison of an integer with zero,
+  which gave a wrong result when used as a value (`not (compare x 0 <> 0)`
+  could evaluate to a negative integer, hence to `true`) (#2665)
+* Compiler: fix parsing of an arrow function whose body is an async arrow
+  function with an unparenthesized parameter, such as `x => async y => y`
+  (#2666)
+* Compiler/Wasm: with separate compilation, code compiled at run time
+  (toplevel, dynlink) can call all the primitives of the runtime, not only
+  some of them (#2653)
+* Compiler: fix `build-fs` output embedding large binary files, which called
+  a base64 decoder it did not include (#2620)
+* Compiler: fix `--enable callgen`, which could crash the compiler or evaluate
+  a function computed by a call several times (#2619)
+* Compiler: trampoline tail calls between mutually recursive functions with
+  `--disable optcall`, to avoid stack overflows (#2597)
 * Compiler: fix a miscompilation of `Int_trie` by OxCaml's flambda2 at -O2
   and -O3 (#2560)
+* Compiler: fix a stack overflow in the dataflow solvers on deep graphs,
+  when the compiler itself runs in Wasm (#2568)
+* Compiler: fix mutually recursive tail calls with `--set tc_depth=0` (#2591)
+* Compiler: with separate compilation, export the `//Alias` names of the
+  primitives defined in user runtime files (#2604)
+* Compiler: do not inline functions with open recursion through a record
+  of closures as functors (memory blow-up at --opt 2 with OCaml 5.6) (#2599)
+* Compiler: fix the compact printing of number literals with a trailing dot
+  followed by a keyword (`5. in o` was printed as `5.in o`) (#2603)
+* Compiler: fix a failure (`Targetint.of_string_exn`) when an integer
+  addition, subtraction or shift is applied to a float constant in dead
+  code (GADTs) (#2618)
+* Compiler: fix float constants being truncated to integers when the
+  compiler itself runs in JavaScript (#2616)
+* Compiler: fix the naming of labels in default parameters, of `var`s in
+  class static blocks, and of nested source and generated labels (#2598)
+* Compiler: fix stack overflows on functions with very long chains of blocks
+  (e.g. the initialization code of a large program), in the block traversals,
+  the merging of blocks, the purity analysis and the computation of strongly
+  connected components (#2656)
+* Compiler: fix a crash of the toplevel when debug information is enabled
+  ("Assertion failed" in parse_bytecode.ml), a regression in 6.5.0 (#2652)
+
+### Effects
+* Compiler: with `--effects=double-translation`, trampoline mutually recursive
+  functions without CPS version, and no longer give them one for tail calls (#2593)
+
+### Wasm
+* Compiler/Wasm: no stack overflow on very long functions in the tail call
+  pass, e.g. when compiling the bytecode of a large library at run time
+  (Dynlink in a browser, where the stack can't be enlarged) (#2642)
+* Compiler/Wasm: fix comparisons with the result of `x lsr n` when `x` is
+  negative and `n` is not a constant and is zero (#2622)
+* Compiler/Wasm: box variables typed as integers before using them as a
+  reference cell, an array or a function (dead GADT branches) (#2615)
+* Compiler/Wasm: fix invalid code when a number is tested, raised, checked as
+  an array or used as another kind of number (dead GADT branches) (#2621)
+* Compiler/Wasm: fix the typing of array accesses to constant blocks (such as
+  the method names of classes): objects could fail with an illegal cast (#2596)
+* Compiler/Wasm: export the shapes of separately compiled units, so that
+  other units can call their functions directly (#2587)
+* Runtime/Wasm: with WASI, parse negative decimal floats that round to the
+  smallest subnormal or to zero correctly (#2632)
+* Runtime/Wasm: reject hexadecimal floats with two exponent signs (#2632)
+* Runtime/Wasm: fix `Float.fma` when the result is subnormal (#2632)
+* Runtime/Wasm: parse hexadecimal floats with a subnormal value with a single
+  rounding (#2632)
+* Runtime/Wasm: the integer formatting primitives accept several flags, and
+  ignore `+` and ` ` for unsigned conversions, as in C (#2631)
+* Runtime/Wasm: add the system constants needed with `--disable staticeval`
+  (`caml_sys_const_big_endian`, `caml_sys_const_backend_type`, ...) (#2601)
+
+### Runtime
+* Runtime: the marshaling primitives (`Marshal.to_string`, `Marshal.to_bytes`,
+  `Marshal.from_bytes`, `Marshal.data_size`) are no longer annotated as
+  mutable, so that an ignored call which raises is not removed (#2552, #2554)
+* Runtime/JS: `Marshal` keeps the sign of `-0.`, which was read back as `+0.`
+  (#2650)
+* Runtime: `Str.replace_matched` raises `Invalid_argument` when a group
+  referenced by the replacement extends past the end of the supplied string,
+  instead of truncating it (JS) or trapping (Wasm) (#NNNN)
+* Runtime: accurate `Float.erf` and `Float.erfc` (ported from fdlibm), instead
+  of an approximation good to 1e-7 only (#2635)
+* Runtime: fix the rounding of `Float.fma` on some subnormal ties (#2632)
+* Runtime: round the float32 results of `fma`, of conversions from int64 and of
+  `Float32.of_string` only once (#2632)
+* Runtime: fix `Int32.of_string` and `Nativeint.of_string` failure messages, `%h`
+  with precision 0, flags and NaNs, and the `Marshal` header of empty arrays (#2602)
+* Runtime: `Printf` float formatting matches C: `%e`, `%f` and `%g` round
+  ties to even, and `%g` of values >= 1e21 uses fixed notation while the
+  exponent is below the precision (#2527)
+* Runtime: ensure empty float arrays use tag 0 rather than 254 for
+  Float.Array.concat and recursive dummy allocations, and in JavaScript also
+  for Float.Array.append, sub, create and make (#2594)
+* Runtime/JS: on Windows, the drive letter of a mount point is not case
+  sensitive (#2660)
+
+### Libraries
+* Toplevel: `js_of_ocaml-toplevel` depends on `js_of_ocaml-ppx`, so that
+  `js_of_ocaml-toplevel.worker_lwt_client` is no longer silently skipped when
+  the ppx is not installed first (#2627)
+* Ppx: `[@@deriving json]` on a non-recursive type no longer triggers warning
+  39 (unused rec flag), an error in the dev profile of dune (#2662)
 
 # 6.5.0 (2026-10-22) - Lille
 
@@ -100,6 +303,8 @@
   the Chrome profiler (#2417)
 * Compiler/Wasm: the linker supports the wide arithmetic and custom
   descriptor instructions (#2515)
+* Compiler/Wasm: the linker supports custom descriptor types and 64-bit
+  limits, and reports malformed modules and ambiguous imports (#2677)
 * Compiler/Wasm: store more long-lived toplevel variables in globals; fix a
   crash when one of them is assigned in a `try` body (#2516)
 * Runtime/Wasm: faster `caml_hash`, `compare`, lexer engines, `Str`

@@ -28,6 +28,10 @@ let debug_sourcemap = Debug.find "sourcemap"
 
 let times = Debug.find "times"
 
+(* The Wasm code generator names the counter of a conversion site after the
+   enclosing function and its location *)
+let count_conversion_sites = Debug.find ~even_if_quiet:true "count-conversion-sites"
+
 type bytecode = string
 
 let predefined_exceptions =
@@ -47,26 +51,51 @@ module Debug : sig
 
   val dbg_section_needed : t -> bool
 
-  val find : t -> Code.Addr.t -> Ident.t option array * Env.summary
+  type modules
+
+  type kind =
+    | Kind_before
+    | Kind_after
+    | Kind_pseudo
+
+  type info =
+    | Info_function
+    | Info_return
+    | Info_other
+
+  type rec_env
+
+  (* What we keep of a debug event *)
+  type event = private
+    { names : Ident.t array
+    ; rec_env : rec_env
+    ; modules : modules
+    ; source : string option
+    ; loc : Location.t
+    ; kind : kind
+    ; info : info
+    }
+
+  val no_ident : Ident.t
+
+  val find : t -> Code.Addr.t -> Ident.t array * modules
+
+  val is_module : modules -> Ident.t -> bool
 
   val find_rec : t -> Code.Addr.t -> (int * Ident.t) list
 
   val find_loc : t -> position:position -> Code.Addr.t -> Parse_info.t option
 
-  val find_locs : t -> int -> (string option * Instruct.debug_event) list
+  val find_locs : t -> int -> event list
 
-  val event_location :
-       position:position
-    -> source:string option
-    -> event:Instruct.debug_event
-    -> Parse_info.t
+  val event_location : position:position -> event -> Parse_info.t
 
-  val read_event :
+  val read_unit_events :
        paths:string list
     -> crcs:string option String.Hashtbl.t
     -> orig:int
     -> t
-    -> Instruct.debug_event
+    -> Instruct.debug_event list
     -> unit
 
   val read :
@@ -108,9 +137,68 @@ end = struct
     }
   [@@ocaml.warning "-unused-field"]
 
-  type event_and_source =
-    { event : debug_event
+  (* Whether the capitalized identifiers bound on the stack are modules.
+     There is one table per compilation unit: the stamp of an identifier
+     is only unique within its unit. *)
+  type modules = bool Ident.Tbl.t
+
+  type kind =
+    | Kind_before
+    | Kind_after
+    | Kind_pseudo
+
+  type info =
+    | Info_function
+    | Info_return
+    | Info_other
+
+  (* The part of the compilation environment where the functions of a
+     recursive definition are bound. We keep the value read from the
+     bytecode file, which shares a lot between events. *)
+  module Rec_env = struct
+    type t = int Ident.tbl
+
+    let get (env : compilation_env) : t = env.ce_rec
+  end
+  [@@if
+    ocaml_version < (4, 14, 3) || (ocaml_version >= (5, 0) && ocaml_version < (5, 2, 0))]
+
+  module Rec_env = struct
+    type t = closure_env
+
+    let get (env : compilation_env) : t = env.ce_closure
+  end
+  [@@if
+    not
+      (ocaml_version < (4, 14, 3)
+      || (ocaml_version >= (5, 0) && ocaml_version < (5, 2, 0)))]
+
+  type rec_env = Rec_env.t
+
+  (* What we keep of a debug event. The events are large once
+     unmarshalled, and there are many of them: we only retain the
+     pieces of information we use. *)
+  type event =
+    { names : Ident.t array
+          (* The identifier bound to each stack slot, indexed from the
+             top of the stack *)
+    ; rec_env : rec_env
+    ; modules : modules
     ; source : path option
+    ; loc : Location.t (* [Location.none] when locations are not needed *)
+    ; kind : kind
+    ; info : info
+    }
+
+  (* Marks the stack slots which are not bound to an identifier *)
+  let no_ident = Ident.create_local "*none*"
+
+  (* Consecutive events often have the same stack: in this case, we
+     share their arrays of names. *)
+  type last_names =
+    { mutable last_stack : int Ident.tbl
+    ; mutable last_stacksize : int
+    ; mutable last_slots : Ident.t array
     }
 
   module UnitTable = Hashtbl.Make (struct
@@ -122,10 +210,11 @@ end = struct
   end)
 
   type t =
-    { events_by_pc : event_and_source Int.Hashtbl.t
+    { events_by_pc : event Int.Hashtbl.t
     ; units : ml_unit UnitTable.t
     ; names : bool
     ; enabled : bool
+    ; closure_locations : bool
     ; include_cmis : bool
     }
 
@@ -147,6 +236,7 @@ end = struct
     ; units = UnitTable.create 17
     ; names
     ; enabled
+    ; closure_locations = enabled || count_conversion_sites ()
     ; include_cmis
     }
 
@@ -160,7 +250,9 @@ end = struct
       ~paths
       ~crcs
       ~orig
-      { events_by_pc; units; names; enabled; include_cmis = _ }
+      ~modules
+      ~last_names
+      { events_by_pc; units; names; enabled; closure_locations; include_cmis = _ }
       ev =
     let pos_fname =
       match ev.ev_loc.Location.loc_start.Lexing.pos_fname with
@@ -210,8 +302,72 @@ end = struct
     in
     relocate_event orig ev;
     if enabled || names
-    then Int.Hashtbl.add events_by_pc ev.ev_pos { event = ev; source = unit.source };
+    then (
+      (* The typing environment is only used to tell which variables
+         are bound to modules. It is by far the largest part of the
+         debug information, so we resolve this now and drop it. *)
+      Ident.iter
+        (fun ident _ ->
+          match (Ident.name ident).[0] with
+          | 'A' .. 'Z' when not (Ident.Tbl.mem modules ident) -> (
+              match Ocaml_compiler.is_module_in_summary ident ev.ev_typenv with
+              | Module -> Ident.Tbl.add modules ident true
+              | Not_module -> Ident.Tbl.add modules ident false
+              | Unknown -> ())
+          | _ -> ())
+        ev.ev_compenv.ce_stack;
+      (* The array of names ends at the last named slot: the stack may
+         be shorter than [ev_stacksize]. *)
+      let stack = ev.ev_compenv.ce_stack in
+      let slots =
+        if
+          phys_equal stack last_names.last_stack
+          && ev.ev_stacksize = last_names.last_stacksize
+        then last_names.last_slots
+        else
+          let size = ref 0 in
+          Ident.iter (fun _ i -> size := max !size (ev.ev_stacksize - i + 1)) stack;
+          let slots = Array.make !size no_ident in
+          Ident.iter (fun ident i -> slots.(ev.ev_stacksize - i) <- ident) stack;
+          last_names.last_stack <- stack;
+          last_names.last_stacksize <- ev.ev_stacksize;
+          last_names.last_slots <- slots;
+          slots
+      in
+      Int.Hashtbl.add
+        events_by_pc
+        ev.ev_pos
+        { names = slots
+        ; rec_env = Rec_env.get ev.ev_compenv
+        ; modules
+        ; source = unit.source
+        ; loc = (if closure_locations then ev.ev_loc else Location.none)
+        ; kind =
+            (match ev.ev_kind with
+            | Event_before -> Kind_before
+            | Event_after _ -> Kind_after
+            | Event_pseudo -> Kind_pseudo)
+        ; info =
+            (match ev.ev_info with
+            | Event_function -> Info_function
+            | Event_return _ -> Info_return
+            | Event_other -> Info_other)
+        });
     ()
+
+  let read_unit_events ~paths ~crcs ~orig debug evl =
+    let modules = Ident.Tbl.create 17 in
+    let last_names =
+      { last_stack = Ident.empty; last_stacksize = 0; last_slots = [||] }
+    in
+    List.iter evl ~f:(read_event ~paths ~crcs ~orig ~modules ~last_names debug)
+
+  let no_modules : modules = Ident.Tbl.create 0
+
+  let is_module modules ident =
+    match Ident.Tbl.find modules ident with
+    | b -> b
+    | exception Not_found -> false
 
   let crc_table crcs =
     let t = String.Hashtbl.create 17 in
@@ -238,7 +394,7 @@ end = struct
       let slim = Ocaml_compiler.slim_summary () in
       let evl = List.map evl ~f:(fun ev -> { ev with ev_typenv = slim ev.ev_typenv }) in
       let paths = read_paths ic @ includes in
-      List.iter evl ~f:(read_event ~paths ~crcs ~orig debug)
+      read_unit_events ~paths ~crcs ~orig debug evl
 
   let read_event_list debug ~crcs ~includes ~orig ic =
     read_events debug ~crcs:(crc_table crcs) ~includes ~orig ic
@@ -252,26 +408,15 @@ end = struct
       read_events t ~crcs ~includes ~orig ic
     done
 
-  (* The identifier bound to each stack slot, indexed from the top of
-     the stack *)
   let find { events_by_pc; _ } pc =
     match Int.Hashtbl.find_opt events_by_pc pc with
-    | None -> [||], Env.Env_empty
-    | Some { event; _ } ->
-        let names = Array.make event.ev_stacksize None in
-        Ident.fold_name
-          (fun ident i () -> names.(event.ev_stacksize - i) <- Some ident)
-          event.ev_compenv.ce_stack
-          ();
-        names, event.ev_typenv
+    | None -> [||], no_modules
+    | Some { names; modules; _ } -> names, modules
 
   let find_rec { events_by_pc; _ } pc =
     try
-      let { event; _ } = Int.Hashtbl.find events_by_pc pc in
-      let env = event.ev_compenv in
-      let names =
-        Ident.fold_name (fun ident i acc -> (i / 3, ident) :: acc) env.ce_rec []
-      in
+      let { rec_env; _ } = Int.Hashtbl.find events_by_pc pc in
+      let names = Ident.fold_name (fun ident i acc -> (i / 3, ident) :: acc) rec_env [] in
       List.sort names ~cmp:(fun (i, _) (j, _) -> compare i j)
     with Not_found -> []
   [@@if
@@ -279,10 +424,9 @@ end = struct
 
   let find_rec { events_by_pc; _ } pc =
     try
-      let { event; _ } = Int.Hashtbl.find events_by_pc pc in
-      let env = event.ev_compenv in
+      let { rec_env; _ } = Int.Hashtbl.find events_by_pc pc in
       let names =
-        match env.ce_closure with
+        match rec_env with
         | Not_in_closure -> raise Not_found
         | In_closure { entries; _ } ->
             Ident.fold_name
@@ -310,28 +454,33 @@ end = struct
      Both events are interesting. They are returned by this function
      in the expected order: first after the function call, then before
      the continuation. *)
+  let find_events events_by_pc pc =
+    List.filter (Int.Hashtbl.find_all events_by_pc pc) ~f:(fun { loc; _ } ->
+        not (dummy_location loc))
+
   let find_locs { events_by_pc; enabled; _ } pc =
     (* When the events are only read for the variable names, their
        locations are not needed: leaving them out of the code avoids
        constraining the optimizations. *)
-    if not enabled
-    then []
-    else
-      List.filter_map (Int.Hashtbl.find_all events_by_pc pc) ~f:(fun { event; source } ->
-          if dummy_location event.ev_loc then None else Some (source, event))
+    if not enabled then [] else find_events events_by_pc pc
 
-  let event_location ~position ~source ~event =
+  let event_location ~position { loc; source; _ } =
     let pos =
       match position with
-      | After -> event.ev_loc.Location.loc_end
-      | Before -> event.ev_loc.Location.loc_start
+      | After -> loc.Location.loc_end
+      | Before -> loc.Location.loc_start
     in
     Parse_info.t_of_position ~src:source pos
 
-  let find_loc t ~position pc =
-    match find_locs t pc with
-    | [] -> None
-    | (source, event) :: _ -> Some (event_location ~position ~source ~event)
+  (* The location of a closure is not part of the code, and does not
+     constrain the optimizations *)
+  let find_loc { events_by_pc; closure_locations; _ } ~position pc =
+    if not closure_locations
+    then None
+    else
+      match find_events events_by_pc pc with
+      | [] -> None
+      | event :: _ -> Some (event_location ~position event)
 
   type summary =
     { is_empty : bool
@@ -413,6 +562,113 @@ module Hints = struct
     match Int.Hashtbl.find_opt t.hints pc with
     | Some (Hint_closures l) -> Some l
     | _ -> None
+
+  (* The primitive called by a C_CALL instruction, and its arguments.
+     Depending on the hint, the call is specialized:
+     - unsafe accesses to strings, bytes and bigstrings skip the bound check;
+     - with JavaScript, comparisons of int32 and nativeint values, which are
+       numbers, use the integer comparison primitives, and comparisons of
+       int64 values use dedicated runtime functions;
+     - with JavaScript, when the kind and layout of a bigarray are known and
+       its elements are stored as is in its typed array, it is accessed by a
+       primitive specialized to the layout. *)
+  let extern (hint : Optimization_hint.ccall option) prim (args : Code.prim_arg list) :
+      Code.prim * Code.prim_arg list =
+    match Config.target (), prim, hint, args with
+    | ( _
+      , ( "caml_ba_uint8_get16"
+        | "caml_ba_uint8_get32"
+        | "caml_ba_uint8_get64"
+        | "caml_ba_uint8_getf32"
+        | "caml_string_get16"
+        | "caml_string_get32"
+        | "caml_string_get64"
+        | "caml_string_getf32"
+        | "caml_bytes_get16"
+        | "caml_bytes_get32"
+        | "caml_bytes_get64"
+        | "caml_bytes_getf32"
+        | "caml_ba_uint8_set16"
+        | "caml_ba_uint8_set32"
+        | "caml_ba_uint8_set64"
+        | "caml_ba_uint8_setf32"
+        | "caml_bytes_set16"
+        | "caml_bytes_set32"
+        | "caml_bytes_set64"
+        | "caml_bytes_setf32" )
+      , Some Hint_unsafe
+      , _ ) -> Extern (prim ^ "u", hint), args
+    | `JavaScript, "caml_equal", Some (Hint_int (Int32 | Nativeint)), _ ->
+        Eq { int_only = false }, args
+    | `JavaScript, "caml_notequal", Some (Hint_int (Int32 | Nativeint)), _ ->
+        Neq { int_only = false }, args
+    | `JavaScript, "caml_lessthan", Some (Hint_int (Int32 | Nativeint)), _ -> Lt, args
+    | `JavaScript, "caml_lessequal", Some (Hint_int (Int32 | Nativeint)), _ -> Le, args
+    | `JavaScript, "caml_greaterthan", Some (Hint_int (Int32 | Nativeint)), [ y; z ] ->
+        Lt, [ z; y ]
+    | `JavaScript, "caml_greaterequal", Some (Hint_int (Int32 | Nativeint)), [ y; z ] ->
+        Le, [ z; y ]
+    | `JavaScript, "caml_equal", Some (Hint_int Int64), _ ->
+        Extern ("caml_int64_equal", None), args
+    | `JavaScript, "caml_notequal", Some (Hint_int Int64), _ ->
+        Extern ("caml_int64_notequal", None), args
+    | `JavaScript, "caml_lessthan", Some (Hint_int Int64), _ ->
+        Extern ("caml_int64_lessthan", None), args
+    | `JavaScript, "caml_lessequal", Some (Hint_int Int64), _ ->
+        Extern ("caml_int64_lessequal", None), args
+    | `JavaScript, "caml_greaterthan", Some (Hint_int Int64), [ y; z ] ->
+        Extern ("caml_int64_lessthan", None), [ z; y ]
+    | `JavaScript, "caml_greaterequal", Some (Hint_int Int64), [ y; z ] ->
+        Extern ("caml_int64_lessequal", None), [ z; y ]
+    | ( `JavaScript
+      , ( "caml_equal"
+        | "caml_notequal"
+        | "caml_lessthan"
+        | "caml_lessequal"
+        | "caml_greaterthan"
+        | "caml_greaterequal" )
+      , _
+      , _ ) -> Extern (prim, None), args
+    | ( `JavaScript
+      , ( "caml_ba_get_1"
+        | "caml_ba_get_2"
+        | "caml_ba_get_3"
+        | "caml_ba_set_1"
+        | "caml_ba_set_2"
+        | "caml_ba_set_3" )
+      , Some
+          (Hint_bigarray
+             { unsafe
+             ; kind =
+                 ( Float32
+                 | Float32_t
+                 | Float64
+                 | Int8_signed
+                 | Int8_unsigned
+                 | Int16_signed
+                 | Int16_unsigned
+                 | Int32
+                 | Int
+                 | Nativeint )
+             ; layout
+             })
+      , _ ) ->
+        let op =
+          match String.drop_prefix ~prefix:"caml_ba_" prim with
+          | Some op -> op
+          | None -> assert false
+        in
+        ( Extern
+            ( Printf.sprintf
+                "caml_ba_%s_%s%s"
+                (match layout with
+                | C -> "c"
+                | Fortran -> "fortran")
+                (if unsafe then "unsafe_" else "")
+                op
+            , None )
+        , args )
+    | _ -> Extern (prim, hint), args
 end
 
 (* Block analysis *)
@@ -567,6 +823,22 @@ end = struct
 
   let block_desc _ = Block_desc.none [@@if not introspect]
 
+  (* When the compiler itself runs in JavaScript, floats are unboxed
+     numbers, which [Obj.is_block] takes for integers. A number is an
+     integer if it converts back and forth to an int without change (-0.
+     does not). Float constants with an integral value in the int range,
+     such as [1.], are thus still parsed as [Int]. This is harmless when
+     generating JavaScript, where both are the same number. *)
+  let is_unboxed_float x =
+    match Sys.backend_type with
+    | Other "js_of_ocaml" ->
+        let f : float = Obj.magic x in
+        not
+          (Int64.equal
+             (Int64.bits_of_float f)
+             (Int64.bits_of_float (float_of_int (int_of_float f))))
+    | Native | Bytecode | Other _ -> false
+
   let rec parse ?(with_desc = true) x =
     let parse x = parse ~with_desc x in
     if is_null x
@@ -610,6 +882,8 @@ end = struct
           , Unknown
           , if with_desc then block_desc x else Block_desc.none )
       else assert false
+    else if is_unboxed_float x
+    then Float (Int64.bits_of_float (Obj.magic x : float))
     else
       let i : int = Obj.magic x in
       Int (Targetint.of_int_warning_on_overflow i)
@@ -705,7 +979,6 @@ module State = struct
     ; handlers : handler list
     ; globals : globals
     ; immutable : unit Code.Var.Hashtbl.t
-    ; module_or_not : Ocaml_compiler.module_or_not Ident.Tbl.t
     ; reserved : Code.Block_desc.t
           (* Introcaml: descriptor of the next allocated block, set by
              NEXT_RESERVED_BITS and consumed by the following MAKEBLOCK *)
@@ -805,7 +1078,6 @@ module State = struct
     ; handlers = []
     ; globals = g
     ; immutable
-    ; module_or_not = Ident.Tbl.create 0
     ; reserved = Block_desc.none
     }
 
@@ -835,24 +1107,19 @@ module State = struct
     | 'A' .. 'Z' -> true
     | _ -> false
 
-  let rec name_rec debug st i names s summary =
+  let rec name_rec st i names modules s =
     if i < Array.length names
     then
-      match names.(i), s with
-      | None, _ :: srem -> name_rec debug st (i + 1) names srem summary
-      | Some ident, Var v :: srem ->
-          (if maybe_module ident && not (Code.Var.Hashtbl.mem st.immutable v)
-           then
-             match Ident.Tbl.find st.module_or_not ident with
-             | Module -> Code.Var.Hashtbl.add st.immutable v ()
-             | Not_module -> ()
-             | (exception Not_found) | Unknown -> (
-                 match Ocaml_compiler.is_module_in_summary ident summary with
-                 | Module ->
-                     Ident.Tbl.add st.module_or_not ident Module;
-                     Code.Var.Hashtbl.add st.immutable v ()
-                 | Not_module -> Ident.Tbl.add st.module_or_not ident Not_module
-                 | Unknown -> ()));
+      let ident = names.(i) in
+      match s with
+      | _ :: srem when phys_equal ident Debug.no_ident ->
+          name_rec st (i + 1) names modules srem
+      | Var v :: srem ->
+          if
+            maybe_module ident
+            && (not (Code.Var.Hashtbl.mem st.immutable v))
+            && Debug.is_module modules ident
+          then Code.Var.Hashtbl.add st.immutable v ();
           let name = Ident.name ident in
           let generated =
             (String.length name > 1 && Char.equal name.[0] '*')
@@ -862,14 +1129,14 @@ module State = struct
             | _ -> false
           in
           Var.set_name v ~generated name;
-          name_rec debug st (i + 1) names srem summary
-      | Some _, _ | None, [] -> assert false
+          name_rec st (i + 1) names modules srem
+      | _ -> assert false
 
   let name_vars st debug pc =
     if Debug.names debug
     then
-      let names, summary = Debug.find debug pc in
-      name_rec debug st 0 names st.stack summary
+      let names, modules = Debug.find debug pc in
+      name_rec st 0 names modules st.stack
 
   let rec make_stack i state =
     if i = 0
@@ -1045,7 +1312,7 @@ type compile_info =
 let string_of_addr debug_data addr =
   List.map
     (Debug.find_locs debug_data addr)
-    ~f:(fun (src, { Instruct.ev_loc = loc; ev_kind = kind; _ }) ->
+    ~f:(fun { Debug.source = src; loc; kind; _ } ->
       let pos (p : Lexing.position) =
         Printf.sprintf "%d:%d" p.pos_lnum (p.pos_cnum - p.pos_bol)
       in
@@ -1056,9 +1323,9 @@ let string_of_addr debug_data addr =
       in
       let kind =
         match kind with
-        | Event_before -> "(before)"
-        | Event_after _ -> "(after)"
-        | Event_pseudo -> "(pseudo)"
+        | Kind_before -> "(before)"
+        | Kind_after -> "(after)"
+        | Kind_pseudo -> "(pseudo)"
       in
       Printf.sprintf "%s:%s-%s %s" file (pos loc.loc_start) (pos loc.loc_end) kind)
 
@@ -1193,48 +1460,48 @@ and compile infos pc state (instrs : instr list) =
         Format.eprintf "@@@@ %s @@@@@." s);
 
   let instrs =
-    let push_event position source event instrs =
+    let push_event position event instrs =
       match instrs with
       | Event _ :: instrs | instrs ->
-          Event (Debug.event_location ~position ~source ~event) :: instrs
+          Event (Debug.event_location ~position event) :: instrs
     in
     List.fold_left
       (Debug.find_locs infos.debug pc)
       ~init:instrs
-      ~f:(fun instrs (source, event) ->
+      ~f:(fun instrs (event : Debug.event) ->
         match event, instrs with
-        | { Instruct.ev_kind = Event_pseudo; ev_info = Event_other; _ }, _ ->
+        | { kind = Kind_pseudo; info = Info_other; _ }, _ ->
             (* Ignore allocation events (not very interesting) *)
             if debug_parser () then Format.eprintf "Ignored allocation event@.";
             instrs
-        | ( { ev_kind = Event_pseudo | Event_after _; ev_info = Event_return _; _ }
+        | ( { kind = Kind_pseudo | Kind_after; info = Info_return; _ }
           , (Let (_, (Apply _ | Prim _)) as i) :: rem ) ->
             (* Event after a call. If it is followed by another event,
                it may have been weaken to a pseudo-event but was kept
                for stack traces *)
             if debug_parser () then Format.eprintf "Added event across call@.";
-            push_event After source event (i :: push_event Before source event rem)
-        | { ev_kind = Event_pseudo; ev_info = Event_function; _ }, [] ->
+            push_event After event (i :: push_event Before event rem)
+        | { kind = Kind_pseudo; info = Info_function; _ }, [] ->
             (* At beginning of function *)
             if debug_parser () then Format.eprintf "Added event at function start@.";
-            push_event Before source event instrs
-        | { ev_kind = Event_after _ | Event_pseudo; ev_info = Event_return _; _ }, _ ->
+            push_event Before event instrs
+        | { kind = Kind_after | Kind_pseudo; info = Info_return; _ }, _ ->
             if debug_parser ()
             then
               Format.eprintf "Ignored useless event (beginning of a block after a call)@.";
             instrs
-        | { ev_kind = Event_after _; ev_info = Event_other; _ }, _ ->
+        | { kind = Kind_after; info = Info_other; _ }, _ ->
             if debug_parser ()
             then Format.eprintf "Ignored useless event (before a raise)@.";
             (* We already have an event for the exception. The
                compiler add these events for stack traces. *)
             instrs
-        | { ev_kind = Event_before; ev_info = Event_other; _ }, _
-        | { ev_kind = Event_before | Event_pseudo; ev_info = Event_function; _ }, _ ->
+        | { kind = Kind_before; info = Info_other; _ }, _
+        | { kind = Kind_before | Kind_pseudo; info = Info_function; _ }, _ ->
             if debug_parser () then Format.eprintf "added event@.";
-            push_event Before source event instrs
-        | { ev_kind = Event_after _; ev_info = Event_function; _ }, _
-        | { ev_kind = Event_before; ev_info = Event_return _; _ }, _ ->
+            push_event Before event instrs
+        | { kind = Kind_after; info = Info_function; _ }, _
+        | { kind = Kind_before; info = Info_return; _ }, _ ->
             (* Nonsensical events *)
             assert false)
   in
@@ -2178,6 +2445,7 @@ and compile infos pc state (instrs : instr list) =
     | CHECK_SIGNALS -> compile infos (pc + 1) state instrs
     | C_CALL1 ->
         let prim = primitive_name state (getu code (pc + 1)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let noop =
           match prim, Config.target () with
           | "%identity", _ -> true
@@ -2205,32 +2473,14 @@ and compile infos pc state (instrs : instr list) =
             infos
             (pc + 2)
             state
-            (Let (x, Prim (Extern (prim, Hints.find_ccall_opt infos.hints pc), [ Pv y ]))
-            :: instrs)
+            (let prim, args = Hints.extern hint prim [ Pv y ] in
+             Let (x, Prim (prim, args)) :: instrs)
     | C_CALL2 ->
         let prim = primitive_name state (getu code (pc + 1)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let y = State.accu state in
         let z = State.peek 0 state in
         let x, state = State.fresh_var state in
-        let prim =
-          match prim with
-          | "caml_ba_uint8_get16"
-          | "caml_ba_uint8_get32"
-          | "caml_ba_uint8_get64"
-          | "caml_ba_uint8_getf32"
-          | "caml_string_get16"
-          | "caml_string_get32"
-          | "caml_string_get64"
-          | "caml_string_getf32"
-          | "caml_bytes_get16"
-          | "caml_bytes_get32"
-          | "caml_bytes_get64"
-          | "caml_bytes_getf32" -> (
-              match Hints.find_ccall_opt infos.hints pc with
-              | Some Hint_unsafe -> prim ^ "u"
-              | _ -> prim)
-          | _ -> prim
-        in
         if debug_parser ()
         then
           Format.printf
@@ -2242,61 +2492,15 @@ and compile infos pc state (instrs : instr list) =
             y
             Var.print
             z;
-        let prim, y, z =
-          match Config.target () with
-          | `Wasm | `C -> Extern (prim, Hints.find_ccall_opt infos.hints pc), y, z
-          | `JavaScript -> (
-              match prim with
-              | "caml_equal"
-              | "caml_notequal"
-              | "caml_lessthan"
-              | "caml_greaterthan"
-              | "caml_lessequal"
-              | "caml_greaterequal" -> (
-                  let prim_of_ext = function
-                    | "caml_equal" -> Eq { int_only = false }, y, z
-                    | "caml_notequal" -> Neq { int_only = false }, y, z
-                    | "caml_lessthan" -> Lt, y, z
-                    | "caml_lessequal" -> Le, y, z
-                    | "caml_greaterequal" -> Le, z, y
-                    | "caml_greaterthan" -> Lt, z, y
-                    | _ -> assert false
-                  in
-                  match Hints.find_ccall_opt infos.hints pc with
-                  | Some (Hint_int boxed) -> (
-                      match boxed with
-                      | Nativeint -> prim_of_ext prim
-                      | Int32 -> prim_of_ext prim
-                      | Int64 -> Extern (prim, None), y, z)
-                  | _ -> Extern (prim, None), y, z)
-              | _ -> Extern (prim, Hints.find_ccall_opt infos.hints pc), y, z)
-        in
-        compile
-          infos
-          (pc + 2)
-          (State.pop 1 state)
-          (Let (x, Prim (prim, [ Pv y; Pv z ])) :: instrs)
+        let prim, args = Hints.extern hint prim [ Pv y; Pv z ] in
+        compile infos (pc + 2) (State.pop 1 state) (Let (x, Prim (prim, args)) :: instrs)
     | C_CALL3 ->
         let prim = primitive_name state (getu code (pc + 1)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let y = State.accu state in
         let z = State.peek 0 state in
         let t = State.peek 1 state in
         let x, state = State.fresh_var state in
-        let prim =
-          match prim with
-          | "caml_ba_uint8_set16"
-          | "caml_ba_uint8_set32"
-          | "caml_ba_uint8_set64"
-          | "caml_ba_uint8_setf32"
-          | "caml_bytes_set16"
-          | "caml_bytes_set32"
-          | "caml_bytes_set64"
-          | "caml_bytes_setf32" -> (
-              match Hints.find_ccall_opt infos.hints pc with
-              | Some Hint_unsafe -> prim ^ "u"
-              | _ -> prim)
-          | _ -> prim
-        in
         if debug_parser ()
         then
           Format.printf
@@ -2310,19 +2514,12 @@ and compile infos pc state (instrs : instr list) =
             z
             Var.print
             t;
-        compile
-          infos
-          (pc + 2)
-          (State.pop 2 state)
-          (Let
-             ( x
-             , Prim
-                 (Extern (prim, Hints.find_ccall_opt infos.hints pc), [ Pv y; Pv z; Pv t ])
-             )
-          :: instrs)
+        let prim, args = Hints.extern hint prim [ Pv y; Pv z; Pv t ] in
+        compile infos (pc + 2) (State.pop 2 state) (Let (x, Prim (prim, args)) :: instrs)
     | C_CALL4 ->
         let nargs = 4 in
         let prim = primitive_name state (getu code (pc + 1)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let state = State.push state in
         let x, state = State.fresh_var state in
         let args, state = State.grab nargs state in
@@ -2339,15 +2536,12 @@ and compile infos pc state (instrs : instr list) =
           infos
           (pc + 2)
           state
-          (Let
-             ( x
-             , Prim
-                 ( Extern (prim, Hints.find_ccall_opt infos.hints pc)
-                 , List.map args ~f:(fun x -> Pv x) ) )
-          :: instrs)
+          (let prim, args = Hints.extern hint prim (List.map args ~f:(fun x -> Pv x)) in
+           Let (x, Prim (prim, args)) :: instrs)
     | C_CALL5 ->
         let nargs = 5 in
         let prim = primitive_name state (getu code (pc + 1)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let state = State.push state in
         let x, state = State.fresh_var state in
         let args, state = State.grab nargs state in
@@ -2364,15 +2558,12 @@ and compile infos pc state (instrs : instr list) =
           infos
           (pc + 2)
           state
-          (Let
-             ( x
-             , Prim
-                 ( Extern (prim, Hints.find_ccall_opt infos.hints pc)
-                 , List.map args ~f:(fun x -> Pv x) ) )
-          :: instrs)
+          (let prim, args = Hints.extern hint prim (List.map args ~f:(fun x -> Pv x)) in
+           Let (x, Prim (prim, args)) :: instrs)
     | C_CALLN ->
         let nargs = getu code (pc + 1) in
         let prim = primitive_name state (getu code (pc + 2)) in
+        let hint = Hints.find_ccall_opt infos.hints pc in
         let state = State.push state in
         let x, state = State.fresh_var state in
         let args, state = State.grab nargs state in
@@ -2389,12 +2580,8 @@ and compile infos pc state (instrs : instr list) =
           infos
           (pc + 3)
           state
-          (Let
-             ( x
-             , Prim
-                 ( Extern (prim, Hints.find_ccall_opt infos.hints pc)
-                 , List.map args ~f:(fun x -> Pv x) ) )
-          :: instrs)
+          (let prim, args = Hints.extern hint prim (List.map args ~f:(fun x -> Pv x)) in
+           Let (x, Prim (prim, args)) :: instrs)
     | (CONST0 | CONST1 | CONST2 | CONST3) as cc ->
         let x, state = State.fresh_var state in
         let n =
@@ -3389,13 +3576,12 @@ let from_bytes ~prims ~debug (code : bytecode) =
   if Debug.names debug_data
   then
     Array.iter debug ~f:(fun l ->
-        List.iter l ~f:(fun ev ->
-            Debug.read_event
-              ~paths:[]
-              ~crcs:(String.Hashtbl.create 17)
-              ~orig:0
-              debug_data
-              ev));
+        Debug.read_unit_events
+          ~paths:[]
+          ~crcs:(String.Hashtbl.create 17)
+          ~orig:0
+          debug_data
+          l);
   if times () then Format.eprintf "    read debug events: %a@." Timer.print t;
   let ident_table =
     let t = Int.Hashtbl.create 17 in

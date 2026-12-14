@@ -64,7 +64,7 @@ let rec collect_apply pc blocks visited tc =
       match block.branch with
       | Return x -> (
           match List.last block.body with
-          | Some (Let (y, Apply { f; exact = true; _ })) when Code.Var.equal x y ->
+          | Some (Let (y, Apply { f; _ })) when Code.Var.equal x y ->
               Some (add_multi f pc tc)
           | None | Some _ -> None)
       | _ -> None
@@ -166,16 +166,21 @@ module Trampoline = struct
         ; branch = Return return
         }
 
-  let bounce_call_block ~x ~f ~args =
+  let bounce_call_block ~counter ~x ~f ~args =
     let return = Code.Var.fork x in
     let new_args = Code.Var.fresh () in
+    let args = List.map args ~f:(fun x -> Pv x) in
     { params = []
     ; body =
         [ Let
             ( new_args
             , Prim
                 ( Extern ("%js_array", None)
-                , Pc (Int Targetint.zero) :: List.map args ~f:(fun x -> Pv x) ) )
+                , match counter with
+                  | None -> args
+                  | Some _ ->
+                      (* The trampoline resets the counter *)
+                      Pc (Int Targetint.zero) :: args ) )
         ; Let
             (return, Prim (Extern ("caml_trampoline_return", None), [ Pv f; Pv new_args ]))
         ]
@@ -204,7 +209,7 @@ module Trampoline = struct
     ; branch = Return result2
     }
 
-  let has_loop free_pc blocks closures_map all =
+  let has_loop ~on_split free_pc blocks closures_map all =
     debug_cycle "Detect cycles" all;
     let tailcall_max_depth = Config.Param.tailcall_max_depth () in
     let all =
@@ -219,6 +224,7 @@ module Trampoline = struct
         ~f:(fun (blocks, free_pc, closures) (counter, ci) ->
           if debug_tc () then Format.eprintf "Rewriting for %a\n%!" Var.print ci.f_name;
           let new_f = Code.Var.fork ci.f_name in
+          on_split ci.f_name new_f;
           let new_args = List.map ci.args ~f:Code.Var.fork in
           let wrapper_pc = free_pc in
           let free_pc = free_pc + 1 in
@@ -251,7 +257,7 @@ module Trampoline = struct
                 let block = Addr.Map.find pc blocks in
                 let x, args, rem_rev =
                   match List.rev block.body with
-                  | Let (x, Apply { f; args; exact = true }) :: rem_rev ->
+                  | Let (x, Apply { f; args; _ }) :: rem_rev ->
                       assert (Var.equal f ci.f_name);
                       x, args, rem_rev
                   | _ -> assert false
@@ -266,7 +272,10 @@ module Trampoline = struct
                     blocks
                 in
                 let blocks =
-                  Addr.Map.add bounce_call_pc (bounce_call_block ~x ~f:new_f ~args) blocks
+                  Addr.Map.add
+                    bounce_call_pc
+                    (bounce_call_block ~counter ~x ~f:new_f ~args)
+                    blocks
                 in
                 let block =
                   match counter with
@@ -408,7 +417,7 @@ module Trampoline_dt = struct
                 let block = Addr.Map.find pc blocks in
                 let x, args, rem_rev =
                   match List.rev block.body with
-                  | Let (x, Apply { f; args; exact = true }) :: rem_rev ->
+                  | Let (x, Apply { f; args; _ }) :: rem_rev ->
                       assert (Var.equal f ci.f_name);
                       x, args, rem_rev
                   | _ -> assert false
@@ -453,16 +462,50 @@ let emit_unchanged closures_map id =
 
 (* --effects=disabled: nothing is paired, so recursive groups get the classic
    counter-based trampoline and everything else is emitted unchanged. *)
-let dispatch_component_disabled free_pc blocks closures_map = function
+let dispatch_component_disabled ~on_split free_pc blocks closures_map = function
   | SCC.No_loop id -> free_pc, blocks, [ emit_unchanged closures_map id ]
-  | SCC.Has_loop all -> Trampoline.has_loop free_pc blocks closures_map all
+  | SCC.Has_loop all -> Trampoline.has_loop ~on_split free_pc blocks closures_map all
+
+(* Whether a recursive group is made of CPS continuations: the edges of
+   the group are tail calls, and in CPS code, the tail calls on backward
+   edges of the control flow graph check the stack depth (they are in
+   [trampolined_calls], see [Effects.cps_branch]). As every cycle has a
+   backward edge, at least one tail call of the group is such a call.
+   Direct-style code performs no such call. *)
+let is_continuation_group ~trampolined_calls blocks closures_map all =
+  List.exists all ~f:(fun id ->
+      Var.Map.exists
+        (fun f pcs ->
+          List.mem ~eq:Var.equal f all
+          && Addr.Set.exists
+               (fun pc ->
+                 match List.last (Addr.Map.find pc blocks).body with
+                 | Some (Let (x, Apply _)) -> Var.Set.mem x trampolined_calls
+                 | _ -> false)
+               pcs)
+        (Var.Map.find id closures_map).tc)
 
 (* --effects=double-translation: cps_needed closures arrive paired via
-   caml_cps_closure. A paired recursive group gets the CPS-style trampoline;
-   an unpaired recursive group is rare (partial_cps_analysis promotes whole
-   mutually recursive groups to cps_needed) and is left unchanged, since the
-   counter trampoline's bounce doesn't compose with the CPS call-gen. *)
-let dispatch_component_dt free_pc blocks closures_map = function
+   caml_cps_closure. Mutually recursive functions only get a CPS version
+   if one of them needs it (for instance, because it performs an effect):
+   a CPS call point can fall back to the direct-style version of a callee
+   without CPS version (see [Partial_cps_analysis]). Since a function
+   calling a function in CPS is also in CPS, a recursive group is either
+   fully paired or fully unpaired.
+
+   A paired recursive group gets the CPS-style trampoline. An unpaired
+   recursive group is either made of direct-style functions, and gets the
+   counter-based trampoline used without effects, or of CPS
+   continuations, which are left unchanged: the counter trampoline would
+   run their bounces in direct style (see [is_continuation_group] for
+   how they are told apart).
+
+   The two trampolines bound the stack differently: the CPS-style one
+   uses the stack depth budget of CPS calls ([caml_stack_check_depth],
+   reset by [caml_direct_trampoline]), while the counter-based one passes
+   the number of consecutive tail calls as an extra parameter. *)
+let dispatch_component_dt ~trampolined_calls ~on_split free_pc blocks closures_map =
+  function
   | SCC.No_loop id -> (
       let ci = Var.Map.find id closures_map in
       match ci.cps_pair with
@@ -480,22 +523,62 @@ let dispatch_component_dt free_pc blocks closures_map = function
   | SCC.Has_loop all ->
       let paired id = Option.is_some (Var.Map.find id closures_map).cps_pair in
       let all_paired = List.for_all all ~f:paired in
-      (* An SCC is either fully paired or fully unpaired. *)
+      (* An SCC is either fully paired or fully unpaired (see above). *)
       assert (all_paired || not (List.exists all ~f:paired));
       if all_paired
       then Trampoline_dt.has_loop free_pc blocks closures_map all
-      else free_pc, blocks, List.map all ~f:(emit_unchanged closures_map)
+      else if is_continuation_group ~trampolined_calls blocks closures_map all
+      then free_pc, blocks, List.map all ~f:(emit_unchanged closures_map)
+      else Trampoline.has_loop ~on_split free_pc blocks closures_map all
 
-let dispatch_component free_pc blocks closures_map component =
+let dispatch_component ~trampolined_calls ~on_split free_pc blocks closures_map component
+    =
   match Config.effects () with
-  | `Disabled -> dispatch_component_disabled free_pc blocks closures_map component
-  | `Double_translation -> dispatch_component_dt free_pc blocks closures_map component
+  | `Disabled ->
+      dispatch_component_disabled ~on_split free_pc blocks closures_map component
+  | `Double_translation ->
+      dispatch_component_dt
+        ~trampolined_calls
+        ~on_split
+        free_pc
+        blocks
+        closures_map
+        component
   | `Cps | `Jspi | `Native -> assert false
 
-let rec rewrite_closures free_pc blocks body : int * _ * _ list =
+(* Tail calls are collected whatever their [exact] flag, which is not set
+   with --disable optcall: a call to a function of the group with as many
+   arguments as the function has parameters is exact. *)
+let keep_exact_tail_calls blocks closures =
+  let arity =
+    List.fold_left closures ~init:Var.Map.empty ~f:(fun m ci ->
+        Var.Map.add ci.f_name (List.length ci.args) m)
+  in
+  let nargs pc =
+    match List.last (Addr.Map.find pc blocks).body with
+    | Some (Let (_, Apply { args; _ })) -> List.length args
+    | _ -> assert false
+  in
+  List.map closures ~f:(fun ci ->
+      { ci with
+        tc =
+          Var.Map.fold
+            (fun f pcs tc ->
+              match Var.Map.find_opt f arity with
+              | None -> tc
+              | Some n ->
+                  let pcs = Addr.Set.filter (fun pc -> nargs pc = n) pcs in
+                  if Addr.Set.is_empty pcs then tc else Var.Map.add f pcs tc)
+            ci.tc
+            Var.Map.empty
+      })
+
+let rec rewrite_closures ~trampolined_calls ~on_split free_pc blocks body :
+    int * _ * _ list =
   match body with
   | Let (_, Closure _) :: _ ->
       let closures, rem = collect_closures blocks body 0 in
+      let closures = keep_exact_tail_calls blocks closures in
       let closures_map =
         List.fold_left closures ~init:Var.Map.empty ~f:(fun closures_map x ->
             Var.Map.add x.f_name x closures_map)
@@ -507,7 +590,13 @@ let rec rewrite_closures free_pc blocks body : int * _ * _ list =
           ~init:(free_pc, blocks, [])
           ~f:(fun (free_pc, blocks, acc) component ->
             let free_pc, blocks, closures =
-              dispatch_component free_pc blocks closures_map component
+              dispatch_component
+                ~trampolined_calls
+                ~on_split
+                free_pc
+                blocks
+                closures_map
+                component
             in
             let intrs = closures :: acc in
             free_pc, blocks, intrs)
@@ -518,21 +607,27 @@ let rec rewrite_closures free_pc blocks body : int * _ * _ list =
         |> List.sort ~cmp:(fun a b -> compare (pos a) (pos b))
         |> List.concat_map ~f:(fun w -> w.code)
       in
-      let free_pc, blocks, rem = rewrite_closures free_pc blocks rem in
+      let free_pc, blocks, rem =
+        rewrite_closures ~trampolined_calls ~on_split free_pc blocks rem
+      in
       free_pc, blocks, closures @ rem
   | i :: rem ->
-      let free_pc, blocks, rem = rewrite_closures free_pc blocks rem in
+      let free_pc, blocks, rem =
+        rewrite_closures ~trampolined_calls ~on_split free_pc blocks rem
+      in
       free_pc, blocks, i :: rem
   | [] -> free_pc, blocks, []
 
-let f p : Code.program =
+let f ~trampolined_calls ~on_split p : Code.program =
   Code.invariant p;
   let blocks, free_pc =
     Addr.Map.fold
       (fun pc _ (blocks, free_pc) ->
         (* make sure we have the latest version *)
         let block = Addr.Map.find pc blocks in
-        let free_pc, blocks, body = rewrite_closures free_pc blocks block.body in
+        let free_pc, blocks, body =
+          rewrite_closures ~trampolined_calls ~on_split free_pc blocks block.body
+        in
         Addr.Map.add pc { block with body } blocks, free_pc)
       p.blocks
       (p.blocks, p.free_pc)
@@ -541,7 +636,7 @@ let f p : Code.program =
   Code.invariant p;
   p
 
-let f p =
+let f ~trampolined_calls ?(on_split = fun _ _ -> ()) p =
   assert (
     match Config.effects () with
     | `Disabled | `Jspi | `Native | `Double_translation -> true
@@ -551,7 +646,7 @@ let f p =
   | TcNone -> p
   | TcTrampoline ->
       let t = Timer.make () in
-      let p' = f p in
+      let p' = f ~trampolined_calls ~on_split p in
       if Debug.find "times" ()
       then Format.eprintf "  generate closures: %a@." Timer.print t;
       p'

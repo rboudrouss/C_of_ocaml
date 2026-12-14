@@ -12,7 +12,7 @@
 
 (library
  (name jsoo_testsuite_oxcaml)
- (modules test_ugeint test_marshal_float32)
+ (modules test_ugeint test_marshal_float32 test_float32_rounding)
  (libraries unix compiler-libs.common js_of_ocaml-compiler)
  (enabled_if %{oxcaml_supported})
  (inline_tests
@@ -58,10 +58,12 @@
    compare_custom
    test_list_of_js_array
    test_marshal_float32
+   test_float32_rounding
    test_md5_large
    test_ugeint
    ugeint_bytecode_probe
    test_runtime_value
+   runtime_alias
    ephemeron_data
    hash_jsstring
    test_filepath_exists
@@ -74,6 +76,7 @@
    test_sys
    test_nodejs_filesystem_errors
    channel_refill
+   channel_output
    test_promise
    test_lwt_promise
    test_weak_gc
@@ -139,6 +142,22 @@
  (preprocess
   (pps ppx_devtools-expect)))
 
+; runtime_alias calls a primitive through an alias defined in a runtime
+; file, which separate compilation (dev profile) does not see when compiling
+; the module.
+
+(library
+ (name jsoo_test_runtime_alias)
+ (enabled_if
+  (<> %{env:JSOO_TEST_ENGINE=node} wasi))
+ (modules runtime_alias)
+ (js_of_ocaml
+  (javascript_files runtime_alias.js))
+ (inline_tests
+  (modes js))
+ (preprocess
+  (pps ppx_devtools-expect)))
+
 ; compare_custom checks polymorphic comparison between an immediate and a
 ; custom block whose ops register a [compare] operation (as zarith_stubs_js
 ; does). It builds the custom block and registers the op from a companion JS
@@ -186,6 +205,7 @@
 ;   test_custom_name              - custom value names
 ;   test_list_of_js_array         - Js array <-> list conversion
 ;   channel_refill                - Sys_js.set_channel_filler
+;   channel_output                - Sys_js.set_channel_flusher
 ;   test_nodejs_filesystem_errors - node fs error mapping (caml_sys_read_directory)
 
 (library
@@ -200,6 +220,7 @@
   test_custom_name
   test_list_of_js_array
   channel_refill
+  channel_output
   test_nodejs_filesystem_errors)
  (libraries js_of_ocaml)
  (inline_tests

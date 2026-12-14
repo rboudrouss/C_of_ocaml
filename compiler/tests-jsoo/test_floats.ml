@@ -104,6 +104,67 @@ let%expect_test "erfc" =
   p 10.0;
   [%expect {| 0.000000 |}]
 
+let%expect_test "erf and erfc accuracy" =
+  (* Reference values computed with 40 significant digits, then rounded.
+     The JavaScript and Wasm runtimes stay within 2.4 ulps of the exact
+     values; a crude approximation used to be off by up to 1e-7 in
+     absolute terms, so that erf 0 <> 0 and erfc 10 = 0. *)
+  let ulp x =
+    let x = Float.abs x in
+    Float.succ x -. x
+  in
+  let check name f x expected =
+    let r = f x in
+    if not (Float.abs (r -. expected) <= 4. *. ulp expected)
+    then Printf.printf "%s %h = %h, expected %h\n" name x r expected
+  in
+  List.iter
+    (fun (x, erf, erfc) ->
+      check "erf" Float.erf x erf;
+      check "erfc" Float.erfc x erfc)
+    [ 1e-300, 1.1283791670955126e-300, 1.0
+    ; 1e-10, 1.1283791670955126e-10, 0.999999999887162
+    ; 0.1, 0.1124629160182849, 0.887537083981715
+    ; 0.5, 0.5204998778130465, 0.4795001221869535
+    ; 0.8, 0.7421009647076605, 0.2578990352923395
+    ; 0.9, 0.7969082124228322, 0.20309178757716786
+    ; 1.0, 0.8427007929497149, 0.15729920705028513
+    ; 1.2, 0.9103139782296353, 0.08968602177036464
+    ; 1.5, 0.9661051464753108, 0.033894853524689274
+    ; 2.0, 0.9953222650189527, 0.004677734981047266
+    ; 2.5, 0.999593047982555, 0.0004069520174449589
+    ; 3.0, 0.9999779095030014, 2.209049699858544e-05
+    ; 4.0, 0.9999999845827421, 1.541725790028002e-08
+    ; 5.0, 0.9999999999984626, 1.537459794428035e-12
+    ; 5.9, 0.9999999999999999, 7.190409783550478e-17
+    ; 6.5, 1.0, 3.8421483271206475e-20
+    ; 10.0, 1.0, 2.088487583762545e-45
+    ; 15.0, 1.0, 7.212994172451207e-100
+    ; 20.0, 1.0, 5.395865611607901e-176
+    ; 26.0, 1.0, 5.663192408856143e-296
+    ; 26.5, 1.0, 2.2109076642637343e-307
+    ; 27.2, 1.0, 1e-323
+    ; 27.5, 1.0, 0.0
+    ; -1e-10, -1.1283791670955126e-10, 1.000000000112838
+    ; -0.5, -0.5204998778130465, 1.5204998778130465
+    ; -1.0, -0.8427007929497149, 1.8427007929497148
+    ; -3.0, -0.9999779095030014, 1.9999779095030015
+    ; -10.0, -1.0, 2.0
+    ];
+  [%expect {||}];
+  List.iter
+    (fun x -> Printf.printf "%h: erf %h, erfc %h\n" x (Float.erf x) (Float.erfc x))
+    [ 0.; -0.; infinity; neg_infinity; nan; 0x1p-1074 ];
+  [%expect
+    {|
+    0x0p+0: erf 0x0p+0, erfc 0x1p+0
+    -0x0p+0: erf -0x0p+0, erfc 0x1p+0
+    infinity: erf 0x1p+0, erfc 0x0p+0
+    -infinity: erf -0x1p+0, erfc 0x1p+1
+    nan: erf nan, erfc nan
+    0x0.0000000000001p-1022: erf 0x0.0000000000001p-1022, erfc 0x1p+0
+    |}]
+
 let%expect_test "cbrt" =
   let p x = print (Float.cbrt x) in
   p Float.nan;
@@ -173,6 +234,22 @@ let%expect_test "of_string" =
   print' (fun () -> float_of_string x);
   [%expect {| Failure("float_of_string") |}];
   let x = "0x1.1 p-1" in
+  print' (fun () -> float_of_string x);
+  [%expect {| Failure("float_of_string") |}];
+  (* Negative values rounding to the smallest subnormal or to zero
+     (wasi-libc's strtod returned +0 for them) *)
+  let x = "-2.47032822920623272089e-324" in
+  print_string (Printf.sprintf "%h" (float_of_string x));
+  [%expect {| -0x0.0000000000001p-1022 |}];
+  let x =
+    "-2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125e-324"
+  in
+  print_string (Printf.sprintf "%h" (float_of_string x));
+  [%expect {| -0x0p+0 |}];
+  let x = "0x1p-+5" in
+  print' (fun () -> float_of_string x);
+  [%expect {| Failure("float_of_string") |}];
+  let x = "0x1p+-5" in
   print' (fun () -> float_of_string x);
   [%expect {| Failure("float_of_string") |}];
   let x = " -0x1.1" in
@@ -318,6 +395,32 @@ let%expect_test "ldexp into subnormals" =
     infinity
     |}]
 
+(* %h of extreme values (the JS runtime used to normalize them with a
+   loop of up to 1023 multiplications or divisions by 2) *)
+let%expect_test "%h of extreme values" =
+  let p x = Printf.printf "%h %.3h %.0h %+.1h\n" x x x x in
+  p max_float;
+  p (-.max_float);
+  p 1e300;
+  p min_float;
+  p (Float.pred min_float);
+  p 5e-324;
+  p (-5e-324);
+  p 1e-300;
+  p (-0.);
+  [%expect
+    {|
+    0x1.fffffffffffffp+1023 0x2.000p+1023 0x2p+1023 +0x2.0p+1023
+    -0x1.fffffffffffffp+1023 -0x2.000p+1023 -0x2p+1023 -0x2.0p+1023
+    0x1.7e43c8800759cp+996 0x1.7e4p+996 0x1p+996 +0x1.8p+996
+    0x1p-1022 0x1.000p-1022 0x1p-1022 +0x1.0p-1022
+    0x0.fffffffffffffp-1022 0x1.000p-1022 0x1p-1022 +0x1.0p-1022
+    0x0.0000000000001p-1022 0x0.000p-1022 0x0p-1022 +0x0.0p-1022
+    -0x0.0000000000001p-1022 -0x0.000p-1022 -0x0p-1022 -0x0.0p-1022
+    0x1.56e1fc2f8f359p-997 0x1.56ep-997 0x1p-997 +0x1.5p-997
+    -0x0p+0 -0x0.000p+0 -0x0p+0 -0x0.0p+0
+    |}]
+
 (* Hex float literals must be parsed exactly: scaling the mantissa
    with a single multiplication underflows for exponents below -1074
    and double-rounds mantissas wider than 53 bits. *)
@@ -377,3 +480,104 @@ let%expect_test "hex float exponent overflow" =
     infinity
     0x0p+0
     |}]
+
+let%expect_test "hexadecimal printing" =
+  (* No point with precision 0, mantissa rounded to nearest with ties to
+     even, and sign or style character for infinities and NaNs, as in C *)
+  let b = Int64.float_of_bits in
+  Printf.printf "%.0h %+.0H % .0h %.0h %.0h\n" 1e15 355521.0 (-0.) 1.5 2.5;
+  Printf.printf
+    "%.1h %.1h %.1h %.2h\n"
+    (b 0x3ff2800000000000L)
+    (b 0x3ff1800000000000L)
+    (b 0x3fff800000000000L)
+    (b 0x3ff0080000000000L);
+  Printf.printf "%+H % h %+h %h %+h\n" infinity nan neg_infinity infinity 0.;
+  [%expect
+    {|
+    0x2p+49 +0X1P+18 -0x0p+0 0x2p+0 0x1p+1
+    0x1.2p+0 0x1.2p+0 0x2.0p+0 0x1.00p+0
+    +INFINITY  nan -infinity infinity +0x0p+0
+    |}]
+
+let%expect_test "next_after" =
+  let p x y = Printf.printf "%h\n" (Float.next_after x y) in
+  (* No carry between the two 32-bit halves of the bit pattern *)
+  p 1. 2.;
+  [%expect {| 0x1.0000000000001p+0 |}];
+  p 1. 0.;
+  [%expect {| 0x1.fffffffffffffp-1 |}];
+  p (-1.) (-2.);
+  [%expect {| -0x1.0000000000001p+0 |}];
+  p (-1.) 0.;
+  [%expect {| -0x1.fffffffffffffp-1 |}];
+  (* Carry into the high half *)
+  p 0x1.00000ffffffffp0 2.;
+  [%expect {| 0x1.00001p+0 |}];
+  p (-0x1.00000ffffffffp0) (-2.);
+  [%expect {| -0x1.00001p+0 |}];
+  p 0x1.fffffffffffffp0 infinity;
+  [%expect {| 0x1p+1 |}];
+  p (-0x1.fffffffffffffp0) neg_infinity;
+  [%expect {| -0x1p+1 |}];
+  (* Borrow from the high half *)
+  p 0x1.00001p0 0.;
+  [%expect {| 0x1.00000ffffffffp+0 |}];
+  p (-0x1.00001p0) 0.;
+  [%expect {| -0x1.00000ffffffffp+0 |}];
+  p 2. 0.;
+  [%expect {| 0x1.fffffffffffffp+0 |}];
+  p (-2.) 0.;
+  [%expect {| -0x1.fffffffffffffp+0 |}];
+  (* Infinities *)
+  p Float.max_float infinity;
+  [%expect {| infinity |}];
+  p (-.Float.max_float) neg_infinity;
+  [%expect {| -infinity |}];
+  p infinity 0.;
+  [%expect {| 0x1.fffffffffffffp+1023 |}];
+  p neg_infinity 0.;
+  [%expect {| -0x1.fffffffffffffp+1023 |}];
+  p infinity infinity;
+  [%expect {| infinity |}];
+  p infinity neg_infinity;
+  [%expect {| 0x1.fffffffffffffp+1023 |}];
+  (* Zeros and subnormals *)
+  p 0. 1.;
+  [%expect {| 0x0.0000000000001p-1022 |}];
+  p 0. (-1.);
+  [%expect {| -0x0.0000000000001p-1022 |}];
+  p (-0.) 1.;
+  [%expect {| 0x0.0000000000001p-1022 |}];
+  p (-0.) (-1.);
+  [%expect {| -0x0.0000000000001p-1022 |}];
+  p 0x0.0000000000001p-1022 0.;
+  [%expect {| 0x0p+0 |}];
+  p (-0x0.0000000000001p-1022) 0.;
+  [%expect {| -0x0p+0 |}];
+  p 0x0.0000000000001p-1022 1.;
+  [%expect {| 0x0.0000000000002p-1022 |}];
+  p Float.min_float 0.;
+  [%expect {| 0x0.fffffffffffffp-1022 |}];
+  p 0x0.fffffffffffffp-1022 1.;
+  [%expect {| 0x1p-1022 |}];
+  p (-.Float.min_float) 0.;
+  [%expect {| -0x0.fffffffffffffp-1022 |}];
+  p 0x0.00000ffffffffp-1022 1.;
+  [%expect {| 0x0.00001p-1022 |}];
+  p 0x0.0000100000000p-1022 0.;
+  [%expect {| 0x0.00000ffffffffp-1022 |}];
+  (* NaN *)
+  p nan 1.;
+  [%expect {| nan |}];
+  p 1. nan;
+  [%expect {| nan |}]
+
+let%expect_test ("next_after between signed zeros" [@when not (native && win32)]) =
+  (* [next_after x y] is [y] when [x = y]. The C library used by OCaml on
+     Windows returns the smallest subnormal towards [y] instead. *)
+  let p x y = Printf.printf "%h\n" (Float.next_after x y) in
+  p 0. (-0.);
+  [%expect {| -0x0p+0 |}];
+  p (-0.) 0.;
+  [%expect {| 0x0p+0 |}]

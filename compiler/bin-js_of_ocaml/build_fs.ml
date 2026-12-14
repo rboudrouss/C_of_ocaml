@@ -50,12 +50,12 @@ let f { files; output_file; include_dirs } =
   let code =
     {|
 //Provides: jsoo_create_file_extern
-function jsoo_create_file_extern(name,content){
+function jsoo_create_file_extern(name,content,base64){
   if(globalThis.jsoo_create_file)
-    globalThis.jsoo_create_file(name,content);
+    globalThis.jsoo_create_file(name,content,base64);
   else {
     if(!globalThis.jsoo_fs_tmp) globalThis.jsoo_fs_tmp = [];
-    globalThis.jsoo_fs_tmp.push({name:name,content:content});
+    globalThis.jsoo_fs_tmp.push({name:name,content:content,base64:base64});
   }
   return 0;
 }

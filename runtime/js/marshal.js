@@ -183,7 +183,7 @@ function caml_float_of_bytes(a) {
   return caml_int64_float_of_bits(caml_int64_of_bytes(a));
 }
 
-//Provides: caml_input_value_from_bytes mutable
+//Provides: caml_input_value_from_bytes
 //Requires: JsStringReader, UInt8ArrayReader
 //Requires: caml_input_value_from_reader
 //Requires: caml_ml_bytes_content
@@ -281,12 +281,13 @@ var caml_custom_ops = {
   },
 };
 
-//Provides: caml_input_value_from_reader mutable
+//Provides: caml_input_value_from_reader
 //Requires: caml_failwith
 //Requires: caml_float_of_bytes, caml_custom_ops, caml_max_float_array_length
 //Requires: UInt8ArrayReader
 //Requires: caml_decompress_input
-//Requires: caml_set_oo_id
+//Requires: caml_set_oo_id, caml_array_alloc_packed
+//Requires: caml_floatarray_alloc_packed
 function caml_input_value_from_reader(reader) {
   function readvlq(overflow) {
     var c = reader.read8u();
@@ -338,6 +339,24 @@ function caml_input_value_from_reader(reader) {
   if (header_len !== reader.i - old_pos) {
     caml_failwith("caml_input_value_from_reader: invalid header");
   }
+  // Allocate blocks with their final size: growing them field by field
+  // would allocate larger backing stores
+  function alloc_block(tag, size) {
+    switch (size) {
+      case 1:
+        return [tag, 0];
+      case 2:
+        return [tag, 0, 0];
+      case 3:
+        return [tag, 0, 0, 0];
+      case 4:
+        return [tag, 0, 0, 0, 0];
+      case 5:
+        return [tag, 0, 0, 0, 0, 0];
+      default:
+        return caml_array_alloc_packed(tag, size, 0);
+    }
+  }
   var stack = [];
   var objects = [];
   var intern_obj_table = num_objects > 0 ? [] : null;
@@ -355,11 +374,11 @@ function caml_input_value_from_reader(reader) {
       if (code >= 0x80 /*cst.PREFIX_SMALL_BLOCK*/) {
         var tag = code & 0xf;
         var size = (code >> 4) & 0x7;
-        var v = [HEADER(tag, reserved)];
-        if (size === 0) return v;
+        if (size === 0) return [HEADER(tag, reserved)];
+        var v = alloc_block(HEADER(tag, reserved), size);
         if (intern_obj_table) intern_obj_table[obj_counter++] = v;
         if (tag === 248) objects.push(v);
-        stack.push(v, size);
+        stack.push(v, 1, size);
         return v;
       } else return code & 0x3f;
     } else {
@@ -396,11 +415,11 @@ function caml_input_value_from_reader(reader) {
             var tag = header & 0xff;
             // unsigned: bit 31 of the header is set for sizes >= 2^21
             var size = header >>> 10;
-            var v = [HEADER(tag, reserved)];
-            if (size === 0) return v;
+            if (size === 0) return [HEADER(tag, reserved)];
+            var v = alloc_block(HEADER(tag, reserved), size);
             if (intern_obj_table) intern_obj_table[obj_counter++] = v;
             if (tag === 248) objects.push(v);
-            stack.push(v, size);
+            stack.push(v, 1, size);
             return v;
           case 0x13: //cst.CODE_BLOCK64:
             caml_failwith("input_value: data block too large");
@@ -429,8 +448,7 @@ function caml_input_value_from_reader(reader) {
             return v;
           case 0x0e: //cst.CODE_DOUBLE_ARRAY8_LITTLE:
             var len = reader.read8u();
-            var v = new Array(len + 1);
-            v[0] = HEADER(254, reserved);
+            var v = caml_floatarray_alloc_packed(HEADER(254, reserved), len, 0);
             var t = new Array(8);
             if (intern_obj_table) intern_obj_table[obj_counter++] = v;
             for (var i = 1; i <= len; i++) {
@@ -440,8 +458,7 @@ function caml_input_value_from_reader(reader) {
             return v;
           case 0x0d: //cst.CODE_DOUBLE_ARRAY8_BIG:
             var len = reader.read8u();
-            var v = new Array(len + 1);
-            v[0] = HEADER(254, reserved);
+            var v = caml_floatarray_alloc_packed(HEADER(254, reserved), len, 0);
             var t = new Array(8);
             if (intern_obj_table) intern_obj_table[obj_counter++] = v;
             for (var i = 1; i <= len; i++) {
@@ -455,8 +472,7 @@ function caml_input_value_from_reader(reader) {
               caml_failwith(
                 "input_value: object too large to be read back on a 32-bit platform",
               );
-            var v = new Array(len + 1);
-            v[0] = HEADER(254, reserved);
+            var v = caml_floatarray_alloc_packed(HEADER(254, reserved), len, 0);
             if (intern_obj_table) intern_obj_table[obj_counter++] = v;
             var t = new Array(8);
             for (var i = 1; i <= len; i++) {
@@ -470,8 +486,7 @@ function caml_input_value_from_reader(reader) {
               caml_failwith(
                 "input_value: object too large to be read back on a 32-bit platform",
               );
-            var v = new Array(len + 1);
-            v[0] = HEADER(254, reserved);
+            var v = caml_floatarray_alloc_packed(HEADER(254, reserved), len, 0);
             if (intern_obj_table) intern_obj_table[obj_counter++] = v;
             var t = new Array(8);
             for (var i = 1; i <= len; i++) {
@@ -541,9 +556,9 @@ function caml_input_value_from_reader(reader) {
   var res = intern_rec(reader);
   while (stack.length > 0) {
     var size = stack.pop();
+    var d = stack.pop();
     var v = stack.pop();
-    var d = v.length;
-    if (d < size) stack.push(v, size);
+    if (d < size) stack.push(v, d + 1, size);
     v[d] = intern_rec(reader);
   }
   while (objects.length > 0) {
@@ -561,7 +576,7 @@ var caml_marshal_header_size = 20;
 //Version: >= 5.1.0
 var caml_marshal_header_size = 16;
 
-//Provides: caml_marshal_data_size mutable
+//Provides: caml_marshal_data_size
 //Requires: caml_failwith, caml_bytes_unsafe_get
 //Requires: caml_uint8_array_of_bytes
 //Requires: UInt8ArrayReader
@@ -820,9 +835,12 @@ var caml_output_val = (function () {
             ((v.length - 1) << 10) | tag,
           );
         }
-        writer.size_32 += v.length;
-        writer.size_64 += v.length;
-        if (v.length > 1) stack.push(v, 1);
+        // Atoms (empty blocks) are not counted, as in the C runtime
+        if (v.length > 1) {
+          writer.size_32 += v.length;
+          writer.size_64 += v.length;
+          stack.push(v, 1);
+        }
       } else if (caml_is_ml_bytes(v)) {
         if (!caml_is_ml_bytes(caml_string_of_jsbytes(""))) {
           caml_failwith(
@@ -851,7 +869,10 @@ var caml_output_val = (function () {
         writer.size_32 += 1 + (((len + 4) / 4) | 0);
         writer.size_64 += 1 + (((len + 8) / 8) | 0);
       } else {
-        if (v !== (v | 0)) {
+        // If a [-0] is encountered, consider it to be a float instead of an int.
+        // This is safe because OCaml's int operations never return [-0]: they
+        // end in [| 0] or use [Math.imul].
+        if (v !== (v | 0) || (v === 0 && 1 / v < 0)) {
           var type_of_v = typeof v;
           if (type_of_v !== "number")
             caml_failwith("output_value: abstract value (" + type_of_v + ")");
@@ -891,13 +912,13 @@ var caml_output_val = (function () {
   };
 })();
 
-//Provides: caml_output_value_to_string mutable
+//Provides: caml_output_value_to_string
 //Requires: caml_output_val, caml_string_of_uint8_array
 function caml_output_value_to_string(v, flags) {
   return caml_string_of_uint8_array(caml_output_val(v, flags));
 }
 
-//Provides: caml_output_value_to_bytes mutable
+//Provides: caml_output_value_to_bytes
 //Requires: caml_output_val, caml_bytes_of_uint8_array
 function caml_output_value_to_bytes(v, flags) {
   return caml_bytes_of_uint8_array(caml_output_val(v, flags));

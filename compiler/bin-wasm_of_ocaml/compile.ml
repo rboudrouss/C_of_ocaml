@@ -101,14 +101,25 @@ let with_runtime_files ~runtime_wasm_files f =
 let build_runtime () =
   let variables = preprocessor_variables () in
   match
-    List.find_opt Runtime_files.precompiled_runtimes ~f:(fun (flags, _) ->
-        assert (List.length flags = List.length variables);
-        List.equal
-          ~eq:(fun (k1, v1) (k2, v2) ->
-            assert (String.equal k1 k2);
-            Wax_link.value_equal v1 v2)
-          flags
-          variables)
+    (* The precompiled runtimes are not optimized if Binaryen was not
+       available when building wasm_of_ocaml. If it has been installed
+       since, we build an optimized runtime instead. *)
+    if (not Runtime_files.runtimes_optimized) && Binaryen.available ()
+    then (
+      Warning.warn
+        `Unoptimized_runtime
+        "wasm_of_ocaml was built without Binaryen: an optimized runtime is built each \
+         time a program is linked. Reinstall wasm_of_ocaml-compiler to avoid this.@.";
+      None)
+    else
+      List.find_opt Runtime_files.precompiled_runtimes ~f:(fun (flags, _) ->
+          assert (List.length flags = List.length variables);
+          List.equal
+            ~eq:(fun (k1, v1) (k2, v2) ->
+              assert (String.equal k1 k2);
+              Wax_link.value_equal v1 v2)
+            flags
+            variables)
   with
   | Some (_, contents) -> contents
   | None ->
@@ -156,8 +167,10 @@ let runtime_input contents =
   }
 
 (* Link the runtime and the compiled code with our linker, which also
-   removes dead code. Dead code is kept when building a dynamically
-   linkable module, since code loaded later may use it. *)
+   removes dead code. When building a dynamically linkable module, all
+   exports are kept, since code loaded later may use them; only the code
+   unreachable from them is removed (such as unused imports of extra
+   runtime files). *)
 let link_and_remove_dead_code
     ~dynlink
     ~eliminate_duplicates
@@ -173,6 +186,7 @@ let link_and_remove_dead_code
   in
   let { Wasm_link.source_map; imports } =
     Wasm_link.f
+      ~remove_dead_code:dynlink
       ?dependencies:
         (if dynlink
          then None
@@ -236,6 +250,7 @@ let link_and_optimize
       wat_files
       output_file
   in
+  Binaryen.warn_if_unavailable profile;
   let primitives =
     if not (Binaryen.optimizes profile)
     then
@@ -272,20 +287,31 @@ let link_runtime ~profile runtime_wasm_files output_file =
   else
     Fs.with_intermediate_file (Filename.temp_file "extra_runtime" ".wasm")
     @@ fun extra_runtime ->
-    Fs.with_intermediate_file (Filename.temp_file "merged_runtime" ".wasm")
-    @@ fun temp_file ->
     (with_runtime_files ~runtime_wasm_files
     @@ fun runtime_inputs ->
-    Runtime.link
-      ~inputs:(List.map ~f:Runtime.link_input runtime_inputs)
-      ~output_file:temp_file);
-    Binaryen.optimize
-      ~profile
-      ~opt_input_sourcemap:None
-      ~opt_output_sourcemap:None
-      ~input_file:temp_file
-      ~output_file:extra_runtime
-      ();
+    let link ?remove_dead_code output_file =
+      Runtime.link
+        ?remove_dead_code
+        ~inputs:(List.map ~f:Runtime.link_input runtime_inputs)
+        ~output_file
+        ()
+    in
+    if Binaryen.available ()
+    then (
+      Fs.with_intermediate_file (Filename.temp_file "merged_runtime" ".wasm")
+      @@ fun temp_file ->
+      link temp_file;
+      Binaryen.optimize
+        ~profile
+        ~opt_input_sourcemap:None
+        ~opt_output_sourcemap:None
+        ~input_file:temp_file
+        ~output_file:extra_runtime
+        ())
+    else
+      (* Without Binaryen, the imports which are not used are removed by
+         the linker: they may not be provided by the runtime *)
+      link ~remove_dead_code:true extra_runtime);
     Runtime.link
       ~inputs:
         [ runtime_input (build_runtime ())
@@ -293,6 +319,7 @@ let link_runtime ~profile runtime_wasm_files output_file =
             { Binaryen.module_name = "env"; file = extra_runtime; source_map_file = None }
         ]
       ~output_file
+      ()
 
 let generate_prelude ~out_file =
   Filename.gen_file out_file
@@ -306,6 +333,7 @@ let generate_prelude ~out_file =
           ; deadcode_sentinel
           ; shapes = _
           ; trampolined_calls = _
+          ; raising = _
           }
       , global_flow_data ) =
     Driver.optimize_for_wasm ~profile ~shapes:false code
@@ -428,14 +456,17 @@ let run
     ; no_cmis
     ; export_file
     ; fs_files
+    ; target_env
     } =
   Config.set_target `Wasm;
   Jsoo_cmdline.Arg.eval common;
   Config.set_effects_backend effects;
   Jsoo_cmdline.Build_config.process
     `Wasm
+    ~target_env
     ~apply:apply_build_config
     ~print_and_exit:build_config;
+  let target_env = Config.target_env () in
   (* [--toplevel] is turned into a config flag (see {!Cmd_arg}), so that it is
      also picked up when it comes through [--apply-build-config] (e.g. when dune
      compiles the library dependencies of a toplevel). *)
@@ -495,8 +526,8 @@ let run
   List.iter builtin ~f:(fun t ->
       let filename = Builtins.File.name t in
       let runtimes = Linker.Fragment.parse_builtin t in
-      Linker.load_fragments ~target_env:Target_env.Isomorphic ~filename runtimes);
-  Linker.load_files ~target_env:Target_env.Isomorphic runtime_js_files;
+      Linker.load_fragments ~target_env ~filename runtimes);
+  Linker.load_files ~target_env runtime_js_files;
   Linker.check_deps ();
   if times () then Format.eprintf "  parsing js: %a@." Timer.print t1;
   if times () then Format.eprintf "Start parsing...@.";
@@ -544,6 +575,7 @@ let run
             ; deadcode_sentinel
             ; shapes
             ; trampolined_calls = _
+            ; raising = _
             }
         , global_flow_data ) =
       Driver.optimize_for_wasm ~profile ~shapes:true code
@@ -651,6 +683,7 @@ let run
            ~file
            ~opt_source_map_file
        in
+       Binaryen.warn_if_unavailable profile;
        let fragments, shapes =
          if not (Binaryen.optimizes profile)
          then

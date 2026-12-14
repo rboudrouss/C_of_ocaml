@@ -34,11 +34,23 @@ let times = Debug.find "times"
      bool-context-only
 
    Everything else is a non-boolean context. We propagate "not bool-context-only"
-   taint backward through phi-nodes (block params) and Assign edges. *)
+   taint backward through phi-nodes (block params) and Assign edges.
 
-type t = BitSet.t (* not_bool_only: variables that are NOT bool-context-only *)
+   A variable which is bool-context-only can be a JS boolean. We also
+   compute which variables are only tested, so that any JS value with the
+   right truthiness will do (an integer rather than its comparison with
+   zero, for instance). This is more restrictive: [1 - v] expects [v] to be
+   a boolean or 0/1, so the argument of a [Not] whose result is not
+   bool-context-only is not only tested. *)
 
-let is_bool_context_only (t : t) x = not (BitSet.mem t (Var.idx x))
+type t =
+  { not_bool_only : BitSet.t (* variables that are NOT bool-context-only *)
+  ; not_test_only : BitSet.t (* variables that are NOT only tested *)
+  }
+
+let is_bool_context_only t x = not (BitSet.mem t.not_bool_only (Var.idx x))
+
+let is_test_only t x = not (BitSet.mem t.not_test_only (Var.idx x))
 
 let mark_var not_bool_only worklist v =
   let idx = Var.idx v in
@@ -59,6 +71,8 @@ let f (p : program) =
   let backward_edges = Array.make nv [] in
   let not_bool_only = BitSet.create' nv in
   let worklist = Queue.create () in
+  (* The [Not] instructions, as pairs (result, argument) *)
+  let negations = ref [] in
   (* Build backward edges from continuation args to block params *)
   let add_cont_edges (pc, args) =
     let block = Addr.Map.find pc p.blocks in
@@ -71,9 +85,9 @@ let f (p : program) =
     (* Classify instruction uses *)
     List.iter block.body ~f:(fun instr ->
         match instr with
-        | Let (_, Prim (Not, [ Pv _ ])) ->
+        | Let (x, Prim (Not, [ Pv y ])) ->
             (* Bool context: both 1 - v and !v work for JS booleans *)
-            ()
+            negations := (x, y) :: !negations
         | Let (_, Prim (Extern (name, _), [ Pv _ ]))
           when String.equal name "caml_js_from_bool" ->
             (* Bool context: !!v works for JS booleans *)
@@ -121,11 +135,17 @@ let f (p : program) =
   (* Process all blocks *)
   Addr.Map.iter process_block p.blocks;
   (* Propagate taint backward *)
-  while not (Queue.is_empty worklist) do
-    let v = Queue.pop worklist in
-    List.iter
-      backward_edges.(Var.idx v)
-      ~f:(fun pred -> mark_var not_bool_only worklist pred)
-  done;
+  let propagate taint =
+    while not (Queue.is_empty worklist) do
+      let v = Queue.pop worklist in
+      List.iter backward_edges.(Var.idx v) ~f:(fun pred -> mark_var taint worklist pred)
+    done
+  in
+  propagate not_bool_only;
+  (* The argument of a [Not] compiled to [1 - v] is not only tested *)
+  let not_test_only = BitSet.copy not_bool_only in
+  List.iter !negations ~f:(fun (x, y) ->
+      if BitSet.mem not_bool_only (Var.idx x) then mark_var not_test_only worklist y);
+  propagate not_test_only;
   if times () then Format.eprintf "  bool-analysis: %a@." Timer.print t;
-  not_bool_only
+  { not_bool_only; not_test_only }

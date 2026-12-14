@@ -50,11 +50,11 @@
       (func $caml_invalid_argument (param (ref eq))))
 )
 (@else
-   (import "bindings" "ta_length"
+   (import "js" "wasm_ta_length"
       (func $ta_length (param (ref extern)) (result i32)))
-   (import "bindings" "ta_get_i32"
+   (import "js" "wasm_ta_get_i32"
       (func $ta_get_i32 (param (ref extern)) (param i32) (result i32)))
-   (import "bindings" "random_seed" (func $random_seed (result (ref extern))))
+   (import "js" "wasm_random_seed" (func $random_seed (result (ref extern))))
    (import "jslib" "js_of_value"
       (func $js_of_value (param (ref eq)) (result externref)))
    (import "jslib" "value_of_js"
@@ -68,19 +68,19 @@
    (import "jslib" "caml_js_meth_call"
       (func $caml_js_meth_call
          (param (ref eq)) (param (ref eq)) (param (ref eq)) (result (ref eq))))
-   (import "bindings" "argv" (func $argv_fn (result (ref extern))))
-   (import "bindings" "on_windows" (global $on_windows i32))
-   (import "bindings" "on_arm64" (global $on_arm64 i32))
-   (import "bindings" "isatty"
+   (import "js" "wasm_argv" (func $argv_fn (result (ref extern))))
+   (import "js" "wasm_on_windows" (global $on_windows i32))
+   (import "js" "wasm_on_arm64" (global $on_arm64 i32))
+   (import "js" "wasm_isatty"
       (func $isatty (param (ref eq)) (result (ref eq))))
-   (import "bindings" "system" (func $system (param externref) (result (ref eq))))
-   (import "bindings" "getenv" (func $getenv (param externref) (result externref)))
-   (import "bindings" "time" (func $time (result f64)))
+   (import "js" "wasm_system" (func $system (param externref) (result (ref eq))))
+   (import "js" "wasm_getenv" (func $getenv (param externref) (result externref)))
+   (import "js" "wasm_time" (func $time (result f64)))
    (import "fail" "javascript_exception"
       (tag $javascript_exception (param externref)))
    (import "jsstring" "jsstring_test"
       (func $jsstring_test (param externref) (result i32)))
-   (import "bindings" "exit" (func $exit (param i32)))
+   (import "js" "wasm_exit" (func $exit (param i32)))
 ))
    (import "io" "caml_channel_descriptor"
       (func $caml_channel_descriptor (param (ref eq)) (result (ref eq))))
@@ -446,7 +446,22 @@
       (local.get $a))
 ))
 
-   (func (export "caml_sys_const_bigendian")
+   ;; These constants are usually computed statically (see [Eval]), but
+   ;; are needed when compiling with --disable staticeval
+
+   (func (export "caml_sys_const_big_endian")
+      (param (ref eq)) (result (ref eq))
+      (ref.i31 (i32.const 0)))
+
+   (@string $wasm_of_ocaml "wasm_of_ocaml")
+
+   (func (export "caml_sys_const_backend_type")
+      (param (ref eq)) (result (ref eq))
+      ;; Other "wasm_of_ocaml"
+      (array.new_fixed $block 2 (ref.i31 (i32.const 0))
+         (global.get $wasm_of_ocaml)))
+
+   (func (export "caml_sys_const_naked_pointers_checked")
       (param (ref eq)) (result (ref eq))
       (ref.i31 (i32.const 0)))
 

@@ -40,7 +40,7 @@
       (func $encodeStringToUTF8Array
          (param externref) (result (ref $bytes))))
 
-   (import "bindings" "hash_string"
+   (import "js" "wasm_hash_string"
       (func $hash_string (param i32) (param externref) (result i32)))
    (import "bindings" "read_string"
       (func $read_string (param i32) (result externref)))
@@ -48,7 +48,7 @@
       (func $read_string_stream (param i32) (param i32) (result externref)))
    (import "bindings" "write_string"
       (func $write_string (param externref) (result i32)))
-   (import "bindings" "append_string"
+   (import "js" "wasm_append_string"
       (func $append_string (param externref) (param externref) (result externref)))
 
    ;; Scratch buffer for string conversion.  We share the single linear memory

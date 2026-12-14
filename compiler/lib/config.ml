@@ -83,9 +83,13 @@ module Flag = struct
 
   let inline = o ~name:"inline" ~default:true
 
+  let clone_higher_order = o ~name:"clone-higher-order" ~default:true
+
   let effects = o ~name:"effects" ~default:false
 
   let staticeval = o ~name:"staticeval" ~default:true
+
+  let cond_propagation = o ~name:"cond-propagation" ~default:true
 
   let share_constant = o ~name:"share" ~default:true
 
@@ -96,6 +100,8 @@ module Flag = struct
   let genprim = o ~name:"genprim" ~default:true
 
   let excwrap = o ~name:"excwrap" ~default:true
+
+  let exn_sentinel = o ~name:"exn-sentinel" ~default:true
 
   let improved_stacktrace = o ~name:"with-js-error" ~default:false
 
@@ -193,13 +199,21 @@ module Param = struct
 
   let all () = List.map !params ~f:(fun (n, (_, d, valid)) -> n, d, valid)
 
-  (* V8 "optimize" switches with less than 128 case.
-     60 seams to perform well. *)
+  (* Large switches are split into a binary tree of smaller switches.
+     Current engines compile dense switches to jump tables, so splitting
+     does not help, except on QuickJS, which tests the cases one after the
+     other (see compiler/perf-notes/switch/README.md). *)
   let switch_max_case =
-    p ~name:"switch_size" ~desc:"set the maximum number of case in a switch" (int 60)
+    p ~name:"switch_size" ~desc:"set the maximum number of case in a switch" (int 256)
 
   let inlining_limit =
     p ~name:"inlining-limit" ~desc:"set the size limit for inlining" (int 150)
+
+  let functor_inlining_limit =
+    p
+      ~name:"functor-inlining-limit"
+      ~desc:"set the size limit for inlining functor-like functions"
+      (int 2000)
 
   let tailcall_max_depth =
     p
@@ -265,6 +279,14 @@ module Param = struct
       ~desc:"Set tailcall optimisation"
       (enum [ "trampoline", TcTrampoline (* default *); "none", TcNone ])
 
+  let clone_higher_order_budget =
+    p
+      ~name:"clone-budget"
+      ~desc:
+        "set the maximal number of instructions added by cloning a higher-order function \
+         for the functions it is passed"
+      (int 300)
+
   let lambda_lifting_threshold =
     (* When we reach this depth, we start looking for functions to be lifted *)
     p
@@ -312,3 +334,9 @@ let effects () =
 
 let set_effects_backend (backend : effects_backend) =
   effects_ := (backend :> [ `None | effects_backend ])
+
+let target_env_ = ref Target_env.Isomorphic
+
+let target_env () = !target_env_
+
+let set_target_env env = target_env_ := env

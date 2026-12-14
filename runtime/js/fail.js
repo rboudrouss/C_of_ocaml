@@ -28,6 +28,35 @@ function caml_raise_with_arg(tag, arg) {
   throw caml_maybe_attach_backtrace([0, tag, arg]);
 }
 
+// The code generator compiles [raise] to a call to one of the four
+// functions below, which performs the throw: for V8, the cost of a throw
+// grows with the size of the function containing it (see
+// compiler/perf-notes/raise-function).
+
+//Provides: caml_raise_exn
+//Requires: caml_maybe_attach_backtrace
+function caml_raise_exn(exn) {
+  throw caml_maybe_attach_backtrace(exn, 1);
+}
+
+//Provides: caml_reraise_exn
+//Requires: caml_maybe_attach_backtrace
+function caml_reraise_exn(exn) {
+  throw caml_maybe_attach_backtrace(exn, 0);
+}
+
+//Provides: caml_raise_exn_notrace
+function caml_raise_exn_notrace(exn) {
+  throw exn;
+}
+
+//Provides: caml_raise_exn_with_arg
+//Requires: caml_maybe_attach_backtrace
+// [raise (E arg)]: also builds the exception
+function caml_raise_exn_with_arg(tag, arg) {
+  throw caml_maybe_attach_backtrace([0, tag, arg], 1);
+}
+
 //Provides: caml_raise_with_args (const, mutable)
 //Requires: caml_maybe_attach_backtrace
 function caml_raise_with_args(tag, args) {

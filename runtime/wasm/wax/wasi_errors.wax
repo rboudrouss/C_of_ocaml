@@ -1,0 +1,103 @@
+// Wasm_of_ocaml runtime support
+// http://www.ocsigen.org/js_of_ocaml/
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, with linking exception;
+// either version 2.1 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+
+#[if(wasi)]
+{
+    type block = [mut &eq];
+    type bytes = [mut i8];
+    #[export]
+    const error_messages: &block =
+        [
+            "Success",
+            "Argument list too long",
+            "Permission denied",
+            "Address in use",
+            "Address not available",
+            "Address family not supported",
+            "Resource unavailable, or operation would block",
+            "Connection already in progress",
+            "Bad file descriptor",
+            "Bad message",
+            "Device or resource busy",
+            "Operation canceled",
+            "No child processes",
+            "Connection aborted",
+            "Connection refused",
+            "Connection reset",
+            "Resource deadlock would occur",
+            "Destination address required",
+            "Mathematics argument out of domain of function",
+            "Reserved",
+            "File exists",
+            "Bad address",
+            "File too large",
+            "Host is unreachable",
+            "Identifier removed",
+            "Illegal byte sequence",
+            "Operation in progress",
+            "Interrupted function",
+            "Invalid argument",
+            "I/O error",
+            "Socket is connected",
+            "Is a directory",
+            "Too many levels of symbolic links",
+            "File descriptor value too large",
+            "Too many links",
+            "Message too large",
+            "Reserved",
+            "Filename too long",
+            "Network is down",
+            "Connection aborted by network",
+            "Network unreachable",
+            "Too many files open in system",
+            "No buffer space available",
+            "No such device",
+            "No such file or directory",
+            "Executable file format error",
+            "No locks available",
+            "Reserved",
+            "Not enough space",
+            "No message of the desired type",
+            "Protocol not available",
+            "No space left on device",
+            "Function not supported",
+            "The socket is not connected",
+            "Not a directory or a symbolic link to a directory",
+            "Directory not empty",
+            "State not recoverable",
+            "Not a socket",
+            "Not supported, or operation not supported on socket",
+            "Inappropriate I/O control operation",
+            "No such device or address",
+            "Value too large to be stored in data type",
+            "Previous owner died",
+            "Operation not permitted",
+            "Broken pipe",
+            "Protocol error",
+            "Protocol not supported",
+            "Protocol wrong type for socket",
+            "Result too large",
+            "Read-only file system",
+            "Invalid seek",
+            "No such process",
+            "Reserved",
+            "Connection timed out",
+            "Text file busy",
+            "Cross-device link",
+            "Capabilities insufficient",
+        ];
+}

@@ -310,6 +310,7 @@ Unused
 -------
 
 From +array.js:
+caml_array_make_float
 caml_check_bound
 
 From +bigarray.js:
@@ -329,6 +330,12 @@ caml_hash_mix_bigstring
 From +effect.js:
 caml_continuation_use_and_update_handler_noexc
 jsoo_effect_not_supported
+
+From +fail.js:
+caml_raise_exn
+caml_raise_exn_notrace
+caml_raise_exn_with_arg
+caml_reraise_exn
 
 From +float32.js:
 caml_ba_uint8_getf32u
@@ -401,13 +408,20 @@ caml_hash_mix_int64
 
 From +int64.js:
 caml_checked_int64_to_int
+caml_int64_is_negative
+caml_int64_is_zero
 
 From +ints.js:
 caml_div
 caml_mod
 
 From +jslib.js:
+caml_exn_sentinel
 caml_is_js
+caml_pending_exn
+caml_raise_pending_exn
+caml_raise_sentinel
+caml_take_exn
 caml_trampoline
 caml_trampoline_return
 

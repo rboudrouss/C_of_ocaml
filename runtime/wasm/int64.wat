@@ -20,6 +20,10 @@
       (func $parse_sign_and_base
          (param (ref $bytes)) (result i32 i32 i32 i32)))
    (import "ints" "parse_digit" (func $parse_digit (param i32) (result i32)))
+   (import "ints" "format_decimal"
+      (func $format_decimal (param i64 i32) (result (ref $bytes))))
+   (import "ints" "decimal_sign"
+      (func $decimal_sign (param i32 i32) (result i32)))
    (import "ints" "parse_int_format"
       (func $parse_int_format
          (param (ref $bytes)) (result i32 i32 i32 i32 i32)))
@@ -203,29 +207,12 @@
                                   (global.get $INT64_ERRMSG))))
 
    (func $format_int64_default (param $d i64) (result (ref eq))
-      (local $s (ref $bytes))
-      (local $negative i32) (local $i i32) (local $n i64)
-      (if (i64.lt_s (local.get $d) (i64.const 0))
-         (then
-            (local.set $negative (i32.const 1))
-            (local.set $i (i32.const 1))
-            (local.set $d (i64.sub (i64.const 0) (local.get $d)))))
-      (local.set $n (local.get $d))
-      (loop $count
-         (local.set $i (i32.add (local.get $i) (i32.const 1)))
-         (local.set $n (i64.div_u (local.get $n) (i64.const 10)))
-         (br_if $count (i64.ne (local.get $n) (i64.const 0))))
-      (local.set $s (array.new $bytes (i32.const 0) (local.get $i)))
-      (loop $write
-         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
-         (array.set $bytes (local.get $s) (local.get $i)
-            (i32.add (@char "0")
-               (i32.wrap_i64 (i64.rem_u (local.get $d) (i64.const 10)))))
-         (local.set $d (i64.div_u (local.get $d) (i64.const 10)))
-         (br_if $write (i64.ne (local.get $d) (i64.const 0))))
+      (local $negative i32)
+      (local.set $negative (i64.lt_s (local.get $d) (i64.const 0)))
       (if (local.get $negative)
-         (then (array.set $bytes (local.get $s) (i32.const 0) (@char "-"))))
-      (local.get $s))
+         (then (local.set $d (i64.sub (i64.const 0) (local.get $d)))))
+      (return_call $format_decimal (local.get $d)
+         (select (@char "-") (i32.const 0) (local.get $negative))))
 
    (type $chars (array i8))
 
@@ -239,6 +226,7 @@
       (local $negative i32)
       (local $i i32)
       (local $n i64)
+      (local $shift i64)
       (local $chars (ref $chars))
       (local.set $s (ref.cast (ref $bytes) (local.get $vs)))
       (local.set $d (struct.get $int64 1 (ref.cast (ref $int64) (local.get $vd))))
@@ -258,14 +246,24 @@
          (then
             (local.set $negative (i32.const 1))
             (local.set $d (i64.sub (i64.const 0) (local.get $d)))))
+      ;; as in C, the "#" flag is ignored in base 10, and the "+" and " "
+      ;; flags for unsigned conversions
+      (if (i64.eq (local.get $base) (i64.const 10))
+         (then
+            (return_call $format_decimal (local.get $d)
+               (call $decimal_sign (local.get $negative)
+                  (select (local.get $sign_style) (i32.const 0)
+                     (local.get $signed))))))
+      ;; base 8 or 16, unsigned: shift rather than divide by a variable,
+      ;; which would be a hardware division
+      (local.set $shift
+         (select (i64.const 3) (i64.const 4)
+            (i64.eq (local.get $base) (i64.const 8))))
       (local.set $n (local.get $d))
       (loop $count
          (local.set $i (i32.add (local.get $i) (i32.const 1)))
-         (local.set $n (i64.div_u (local.get $n) (local.get $base)))
+         (local.set $n (i64.shr_u (local.get $n) (local.get $shift)))
          (br_if $count (i64.ne (local.get $n) (i64.const 0))))
-      (if (i32.or (local.get $negative)
-                  (local.get $sign_style))
-         (then (local.set $i (i32.add (local.get $i) (i32.const 1)))))
       (if (local.get $alternate)
          (then
             (if (i64.ne (local.get $d) (i64.const 0))
@@ -287,37 +285,20 @@
          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
          (array.set $bytes (local.get $s) (local.get $i)
             (array.get_u $chars (local.get $chars)
-               (i32.wrap_i64 (i64.rem_u (local.get $d) (local.get $base)))))
-         (local.set $d (i64.div_u (local.get $d) (local.get $base)))
+               (i32.wrap_i64
+                  (i64.and (local.get $d)
+                     (i64.sub (local.get $base) (i64.const 1))))))
+         (local.set $d (i64.shr_u (local.get $d) (local.get $shift)))
          (br_if $write (i64.ne (local.get $d) (i64.const 0))))
-      (if (local.get $negative)
+      ;; the "#" prefix, if room was made for it above
+      (if (local.get $i)
          (then
-            (array.set $bytes (local.get $s) (i32.const 0) (@char "-")))
-         (else
-            (if (local.get $sign_style)
+            (array.set $bytes (local.get $s) (i32.const 0) (@char "0"))
+            (if (i64.eq (local.get $base) (i64.const 16))
                (then
-                  (if (i32.eq (local.get $sign_style) (i32.const 1))
-                     (then
-                        (array.set $bytes (local.get $s) (i32.const 0)
-                           (@char "+")))
-                     (else
-                        (array.set $bytes (local.get $s) (i32.const 0)
-                           (@char " "))))))))
-      ;; The "#" flag only prefixes octal/hex; for base 10 it is ignored (as
-      ;; in C). Guarding on base here also stops the "0" from overwriting the
-      ;; sign, since the digit-count phase above only reserves prefix room for
-      ;; base 8/16.
-      (if (i32.and (local.get $alternate)
-                   (i64.ne (local.get $base) (i64.const 10)))
-         (then
-            (if (local.get $i)
-               (then
-                  (array.set $bytes (local.get $s) (i32.const 0) (@char "0"))
-                  (if (i64.eq (local.get $base) (i64.const 16))
-                     (then
-                        (array.set $bytes (local.get $s) (i32.const 1)
-                           (select (@char "X") (@char "x")
-                              (local.get $uppercase)))))))))
+                  (array.set $bytes (local.get $s) (i32.const 1)
+                     (select (@char "X") (@char "x")
+                        (local.get $uppercase)))))))
       (local.get $s))
 
    (@string $unsupported "caml_reinterpret_unboxed_int64_as_tagged_int63 is not supported in wasm.")

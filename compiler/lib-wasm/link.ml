@@ -511,11 +511,13 @@ let report_missing_primitives missing =
   then
     Warning.warn
       `Missing_primitive
-      "There are some missing Wasm primitives\n\
-       Dummy implementations (raising an exception) will be provided.\n\
-       Missing primitives:\n\
+      "There are some missing Wasm primitives@\n\
+       Dummy implementations (raising an exception) will be provided.@\n\
+       Missing primitives:@\n\
        %a"
-      (Format.pp_print_list Format.pp_print_string)
+      (Format.pp_print_list
+         ~pp_sep:(fun _ () -> ())
+         (fun f nm -> Format.fprintf f "  %s@\n" nm))
       missing
 
 let build_runtime_arguments
@@ -645,6 +647,16 @@ let build_runtime_arguments
     | `Jspi -> ("enable_jspi", Javascript.EBool true) :: props
     | `Native -> ("native_effects", Javascript.EBool true) :: props
     | `Disabled | `Cps | `Double_translation -> props
+  in
+  let props =
+    let target_env = Config.target_env () in
+    match target_env with
+    | Isomorphic -> props
+    | Browser | Nodejs ->
+        (* The environment is fixed: the loader does not detect it *)
+        ( "target_env"
+        , Javascript.EStr (Utf8_string.of_string_exn (Target_env.to_string target_env)) )
+        :: props
   in
   let props =
     if List.is_empty embedded_files
@@ -1018,8 +1030,17 @@ let link ~output_file ~linkall ~enable_source_maps ~embedded_files ~files =
             ~pos:0
             ~len:8
       in
+      let module_names, ((runtime_intf, _) as interfaces) =
+        link_to_directory ~files_to_link ~files ~enable_source_maps ~dir:tmp_dir
+      in
+      (* The primitives exported by the runtime are available to code
+         compiled at run time (toplevel, dynlink), even when no linked unit
+         uses them. *)
       let all_primitives =
-        List.fold_left files ~init:StringSet.empty ~f:(fun acc (_, (_, units)) ->
+        List.fold_left
+          files
+          ~init:(StringSet.of_list runtime_intf.Wasm_binary.exports)
+          ~f:(fun acc (_, (_, units)) ->
             List.fold_left units ~init:acc ~f:(fun acc { unit_info; _ } ->
                 List.fold_left unit_info.Unit_info.primitives ~init:acc ~f:(fun acc p ->
                     StringSet.add p acc)))
@@ -1029,9 +1050,6 @@ let link ~output_file ~linkall ~enable_source_maps ~embedded_files ~files =
       let out = Filename.concat tmp_dir (link_info_module ^ ".wasm") in
       Fs.write_file ~name:out ~contents:link_info_wasm;
       let start_to_link = link_info_module :: to_link in
-      let module_names, interfaces =
-        link_to_directory ~files_to_link ~files ~enable_source_maps ~dir:tmp_dir
-      in
       let missing_primitives = compute_missing_primitives interfaces in
       generate_start_function
         ~to_link:start_to_link

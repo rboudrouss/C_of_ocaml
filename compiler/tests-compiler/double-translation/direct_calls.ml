@@ -88,6 +88,7 @@ let%expect_test "direct calls with --effects=double-translation" =
         caml_get_global = runtime.caml_get_global,
         caml_maybe_attach_backtrace = runtime.caml_maybe_attach_backtrace,
         caml_pop_trap = runtime.caml_pop_trap,
+        caml_reraise_exn = runtime.caml_reraise_exn,
         caml_string_of_jsbytes = runtime.caml_string_of_jsbytes,
         caml_wrap_exception = runtime.caml_wrap_exception;
        function caml_call1(f, a0){
@@ -101,14 +102,15 @@ let%expect_test "direct calls with --effects=double-translation" =
                 : runtime.caml_call_gen(f, [a0, a1]);
        }
        function caml_trampoline_cps_call2(f, a0, a1){
+        var c = f.cps;
         return runtime.caml_stack_check_depth()
-                ? f.cps
-                  ? (f.cps.l
+                ? c
+                  ? (c.l
                       >= 0
-                      ? f.cps.l
-                      : f.cps.l = f.cps.length)
+                      ? c.l
+                      : c.l = c.length)
                     === 2
-                    ? f.cps.call(null, a0, a1)
+                    ? c(a0, a1)
                     : runtime.caml_call_gen_cps(f, [a0, a1])
                   : (f.l
                       >= 0
@@ -120,19 +122,21 @@ let%expect_test "direct calls with --effects=double-translation" =
                 : runtime.caml_trampoline_return(f, [a0, a1], 0);
        }
        function caml_exact_trampoline_cps_call(f, a0, a1){
+        var c = f.cps;
         return runtime.caml_stack_check_depth()
-                ? f.cps ? f.cps.call(null, a0, a1) : a1(f(a0))
+                ? c ? c(a0, a1) : a1(f(a0))
                 : runtime.caml_trampoline_return(f, [a0, a1], 0);
        }
        function caml_trampoline_cps_call3(f, a0, a1, a2){
+        var c = f.cps;
         return runtime.caml_stack_check_depth()
-                ? f.cps
-                  ? (f.cps.l
+                ? c
+                  ? (c.l
                       >= 0
-                      ? f.cps.l
-                      : f.cps.l = f.cps.length)
+                      ? c.l
+                      : c.l = c.length)
                     === 3
-                    ? f.cps.call(null, a0, a1, a2)
+                    ? c(a0, a1, a2)
                     : runtime.caml_call_gen_cps(f, [a0, a1, a2])
                   : (f.l
                       >= 0
@@ -144,8 +148,9 @@ let%expect_test "direct calls with --effects=double-translation" =
                 : runtime.caml_trampoline_return(f, [a0, a1, a2], 0);
        }
        function caml_exact_trampoline_cps_call$0(f, a0, a1, a2){
+        var c = f.cps;
         return runtime.caml_stack_check_depth()
-                ? f.cps ? f.cps.call(null, a0, a1, a2) : a2(f(a0, a1))
+                ? c ? c(a0, a1, a2) : a2(f(a0, a1))
                 : runtime.caml_trampoline_return(f, [a0, a1, a2], 0);
        }
        var
@@ -159,10 +164,7 @@ let%expect_test "direct calls with --effects=double-translation" =
         function f(g, x){
          l[1] = [0, function(param){return 0;}, l[1]];
          try{g(); return;}
-         catch(e$0){
-          var e = caml_wrap_exception(e$0);
-          throw caml_maybe_attach_backtrace(e, 0);
-         }
+         catch(e$0){var e = caml_wrap_exception(e$0); caml_reraise_exn(e);}
         }
         f(function(x){});
         f(function(x){});
@@ -174,10 +176,7 @@ let%expect_test "direct calls with --effects=double-translation" =
          var _f_ = l[1];
          l[1] = [0, _c_(), _f_];
          try{g(x); return;}
-         catch(e$0){
-          var e = caml_wrap_exception(e$0);
-          throw caml_maybe_attach_backtrace(e, 0);
-         }
+         catch(e$0){var e = caml_wrap_exception(e$0); caml_reraise_exn(e);}
         }
         function f$1(g, x, cont){
          var _f_ = l[1];
@@ -222,17 +221,12 @@ let%expect_test "direct calls with --effects=double-translation" =
        function test3(x){
         function F(symbol){
          var for$ = 0, r = [0, 0];
-         for(;;){
-          r[1]++;
-          var _e_ = for$ + 1 | 0;
-          if(2 === for$) break;
-          for$ = _e_;
-         }
+         for(;;){r[1]++; if(2 === for$) break; for$ = for$ + 1 | 0;}
          function f(x){return x + 1 | 0;}
-         return [0, , f];
+         return [0, 0, f];
         }
-        var M1 = F(), M2 = F(), _e_ = M2[2].call(null, 2);
-        return [0, M1[2].call(null, 1), _e_];
+        var M1 = F(), M2 = F(), _e_ = M2[2](2);
+        return [0, M1[2](1), _e_];
        }
        function f(){
         function f$0(x){return caml_call2(Stdlib_Printf[2], _a_, x);}
@@ -247,17 +241,16 @@ let%expect_test "direct calls with --effects=double-translation" =
          var for$ = 0, r = [0, 0];
          for(;;){
           r[1]++;
-          var _e_ = for$ + 1 | 0;
-          if(2 === for$){var f$0 = f(); return [0, , f$0];}
-          for$ = _e_;
+          if(2 === for$){var f$0 = f(); return [0, 0, f$0];}
+          for$ = for$ + 1 | 0;
          }
         }
         return F;
        }
        function test4$0(x){
         var F$0 = F(), M1 = F$0(), M2 = F$0();
-        M1[2].call(null, 1);
-        return M2[2].call(null, 2);
+        M1[2](1);
+        return M2[2](2);
        }
        function test4$1(x, cont){
         var F$0 = F(), M1 = F$0(), M2 = F$0();

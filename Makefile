@@ -5,7 +5,7 @@ tests:
 	dune build @runtest @runtest-js
 
 tests-wasm:
-	WASM_OF_OCAML=true dune build @runtest-wasm
+	dune build @runtest-wasm
 
 # Run the OCaml test suite with c_of_ocaml (emcc, node and the wasm32
 # sysroot of ocaml-emcc needed, see tools/c_of_ocaml_tests.sh)
@@ -25,7 +25,7 @@ tests-bun:
 # bun (JavaScriptCore) exposes the JSPI API but does not actually switch
 # stacks, so the default (JSPI) effects mode cannot run there; use CPS effects.
 tests-bun-wasm:
-	JSOO_ENGINE=bun WASM_OF_OCAML=true dune build @runtest-wasm --profile with-effects
+	JSOO_ENGINE=bun dune build @runtest-wasm --profile with-effects
 
 # Validates the Babel downleveling recipe documented in
 # manual/browser-compat.wiki. Requires `npm install` at the repo root
@@ -37,7 +37,7 @@ test-babel-downlevel:
 # digests a 2 GiB sparse file (~40s in JS), so it is not part of `make tests`.
 test-md5-large:
 	JSOO_TEST_MD5_LARGE=true dune build @runtest @runtest-js
-	JSOO_TEST_MD5_LARGE=true WASM_OF_OCAML=true dune build @runtest-wasm
+	JSOO_TEST_MD5_LARGE=true dune build @runtest-wasm
 
 test runtest runtests: tests
 
@@ -45,8 +45,12 @@ test runtest runtests: tests
 # manual/*.mld and the API into _build/default/_doc/_html/; @doc-manual builds the
 # examples into _build/default/manual/files/. The themed ocsigen.org site is then
 # produced by `wodoc build` (see doc/README.md), which the CI runs and deploys.
+# Dune does not copy the images of the manual next to the odoc pages, so we do it
+# here to make _build/default/_doc/_html/js_of_ocaml/ viewable as is.
 doc:
 	dune build @doc @doc-manual
+	mkdir -p _build/default/_doc/_html/js_of_ocaml/files
+	cp -r manual/files/performances _build/default/_doc/_html/js_of_ocaml/files/
 
 promote:
 	dune promote
@@ -60,6 +64,9 @@ fmt-js:
 
 lint-js:
 	npx @biomejs/biome lint
+
+lint-license:
+	tools/check_license_headers.sh
 
 clean:
 	dune clean

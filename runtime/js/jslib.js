@@ -1,4 +1,4 @@
-// Js_of_ocaml library
+// Js_of_ocaml runtime support
 // http://www.ocsigen.org/js_of_ocaml/
 // Copyright (C) 2010 Jérôme Vouillon
 // Laboratoire PPS - CNRS Université Paris Diderot
@@ -232,6 +232,40 @@ function caml_exn_with_js_backtrace(exn, force) {
   return exn;
 }
 
+// Functions called under an exception handler can signal an exception
+// by storing it in [caml_pending_exn] and returning [caml_exn_sentinel]
+// instead of throwing it, which is much cheaper.
+
+//Provides: caml_exn_sentinel
+var caml_exn_sentinel = {};
+
+//Provides: caml_pending_exn
+var caml_pending_exn = 0;
+
+//Provides: caml_raise_sentinel
+//Requires: caml_pending_exn, caml_exn_sentinel
+function caml_raise_sentinel(exn) {
+  caml_pending_exn = exn;
+  return caml_exn_sentinel;
+}
+
+//Provides: caml_take_exn
+//Requires: caml_pending_exn
+function caml_take_exn() {
+  // Clear the pending exception, so that it does not remain reachable
+  var exn = caml_pending_exn;
+  caml_pending_exn = 0;
+  return exn;
+}
+
+// Throw the pending exception. This is done by a dedicated function
+// since a [throw] is cheaper in a small function (see [caml_raise_exn]).
+//Provides: caml_raise_pending_exn
+//Requires: caml_take_exn
+function caml_raise_pending_exn() {
+  throw caml_take_exn();
+}
+
 //Provides: caml_js_error_option_of_exception
 function caml_js_error_option_of_exception(exn) {
   if (exn.js_error) {
@@ -278,8 +312,7 @@ function caml_js_from_array(a) {
 function caml_js_to_array(a) {
   var len = a.length;
   caml_check_array_length(len);
-  var b = new Array(len + 1);
-  b[0] = 0;
+  var b = new Array(len + 1).fill(0);
   for (var i = 0; i < len; i++) b[i + 1] = a[i];
   return b;
 }

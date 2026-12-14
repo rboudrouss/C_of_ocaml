@@ -121,11 +121,22 @@ module String_constant = struct
      a call to the decoding primitive. Short strings stay literals. *)
   let base64_overhead = 24
 
-  let use_base64 s = escaped_size s > base64_size s + base64_overhead
+  let smaller_in_base64 s = escaped_size s > base64_size s + base64_overhead
+
+  let base64_prim target =
+    match target with
+    | Ocaml_string -> "caml_string_of_base64"
+    | Js_string -> "caml_jsbytes_of_base64"
+
+  (* Base64 is only used when a loaded runtime fragment provides the
+     decoding primitive. Code generated without the full runtime (the
+     toplevel, or a tool linking a few fragments of its own) falls back to
+     escaped literals rather than calling a missing primitive. *)
+  let use_base64 target s = smaller_in_base64 s && Primitive.exists (base64_prim target)
 
   let of_string s =
     let encoding =
-      if use_base64 s
+      if use_base64 Ocaml_string s
       then Base64
       else if String.is_ascii s
       then Utf_literal
@@ -137,13 +148,8 @@ module String_constant = struct
     match s with
     | Utf (Utf8 s) -> { target = Js_string; encoding = Utf_literal; contents = s }
     | Byte s ->
-        let encoding = if use_base64 s then Base64 else Byte_literal in
+        let encoding = if use_base64 Js_string s then Base64 else Byte_literal in
         { target = Js_string; encoding; contents = s }
-
-  let base64_prim target =
-    match target with
-    | Ocaml_string -> "caml_string_of_base64"
-    | Js_string -> "caml_jsbytes_of_base64"
 
   (* The runtime primitive, if any, turning the JavaScript literal into
      the target. It is applied at each occurrence of a literal, and once
@@ -326,6 +332,14 @@ module Share = struct
         ; "caml_wrap_exception"
         ; "caml_list_of_js_array"
         ; "caml_maybe_attach_backtrace"
+        ; "caml_raise_exn"
+        ; "caml_reraise_exn"
+        ; "caml_raise_exn_notrace"
+        ; "caml_raise_exn_with_arg"
+        ; "caml_exn_sentinel"
+        ; "caml_raise_sentinel"
+        ; "caml_take_exn"
+        ; "caml_raise_pending_exn"
         ; "jsoo_effect_not_supported"
         ; "caml_int64_create_lo_mi_hi"
         ; "caml_stack_check_depth"
@@ -428,6 +442,16 @@ module Share = struct
           J.EVar v
 end
 
+(* How exceptions are signaled in the code being generated *)
+type exn_ctx =
+  | Throw  (** Outside handlers in a function which is not raising *)
+  | Return_sentinel  (** Outside handlers in a raising function *)
+  | Handler of
+      { label : J.Label.t  (** Label of the [try] statement *)
+      ; exn : Var.t option  (** Variable bound to the exception, if live *)
+      ; used : bool ref
+      }  (** In the body of a [try], break to the handler *)
+
 module Ctx = struct
   type t =
     { blocks : block Addr.Map.t
@@ -442,6 +466,10 @@ module Ctx = struct
     ; freevars : Code.Var.Set.t Code.Addr.Map.t
     ; in_cps : Effects.in_cps
     ; bool_context : Bool_context.t
+    ; raising : Raising_calls.t
+    ; exn_ctx : exn_ctx ref
+    ; single_block : bool ref
+          (** Whether the function being compiled is made of a single block *)
     }
 
   let initial
@@ -453,6 +481,7 @@ module Ctx = struct
       ~freevars
       ~in_cps
       ~bool_context
+      ~raising
       blocks
       live
       trampolined_calls
@@ -469,6 +498,9 @@ module Ctx = struct
     ; freevars
     ; in_cps
     ; bool_context
+    ; raising
+    ; exn_ctx = ref Throw
+    ; single_block = ref false
     }
 end
 
@@ -526,7 +558,10 @@ let unsigned x =
   in
   let pos_int32 =
     match x with
-    | J.ENum num -> ( try Targetint.(J.Num.to_targetint num >= zero) with _ -> false)
+    | J.ENum num -> (
+        match J.Num.to_targetint_opt num with
+        | Some n -> Targetint.(n >= zero)
+        | None -> false)
     | _ -> false
   in
   if pos_int32 then x else unsigned' x
@@ -539,7 +574,12 @@ let plus_int x y =
   match x, y with
   | J.ENum y, x when J.Num.is_zero y -> x
   | x, J.ENum y when J.Num.is_zero y -> x
-  | J.ENum x, J.ENum y -> J.ENum (J.Num.add x y)
+  | J.ENum x', J.ENum y' -> (
+      match J.Num.add x' y' with
+      | Some n -> J.ENum n
+      | None ->
+          (* Not integer literals: a float constant in dead code *)
+          J.EBin (J.Plus, x, y))
   | x, y -> J.EBin (J.Plus, x, y)
 
 let maybe_bool ctx x e =
@@ -550,9 +590,12 @@ let maybe_bool ctx x e =
 (* When the result [x] of an integer comparison with 0 is only used as
    a condition, [0 === e] can be written [!e], and [0 !== e] just [e]:
    an integer is falsy only when equal to 0. Returns the compared
-   expression [e]. *)
-let int_test_zero ctx x ~int_only cy cz =
-  if int_only && Bool_context.is_bool_context_only ctx.Ctx.bool_context x
+   expression [e]. With [!e], [x] is a JS boolean, so it just has to be
+   used in boolean contexts ([usable] is
+   [Bool_context.is_bool_context_only]). With [e], it is an arbitrary
+   integer, so it must only be tested ([Bool_context.is_test_only]). *)
+let int_test_zero ctx x ~usable ~int_only cy cz =
+  if int_only && usable ctx.Ctx.bool_context x
   then
     match cy, cz with
     | J.ENum n, e when J.Num.is_zero n -> Some e
@@ -774,6 +817,10 @@ module Q : sig
   val empty : queue
 
   val is_empty : queue -> bool
+
+  val extract : queue -> Var.t list -> queue * queue
+  (** [extract queue l] removes from [queue] the pure expressions bound
+      to the variables in [l]. Returns them, and the remaining queue. *)
 end = struct
   type elt =
     { prop : prop'
@@ -792,6 +839,17 @@ end = struct
   let empty = { map = Var.Map.empty; muts = Var.Set.empty; rank = 0 }
 
   let is_empty t = Var.Map.is_empty t.map
+
+  let extract queue l =
+    List.fold_left
+      l
+      ~init:({ empty with rank = queue.rank }, queue)
+      ~f:(fun ((q, queue) as acc) x ->
+        match Var.Map.find_opt x queue.map with
+        | Some ({ prop = Const; _ } as elt) ->
+            ( { q with map = Var.Map.add x elt q.map }
+            , { queue with map = Var.Map.remove x queue.map } )
+        | Some _ | None -> acc)
 
   let access_queue ~live queue x =
     let idx = Var.idx x in
@@ -904,6 +962,10 @@ module Expr_builder : sig
 
   val access' : ctx:Ctx.t -> prim_arg -> J.expression t
 
+  val access_pure : ctx:Ctx.t -> Var.t -> (J.expression * bool) t
+  (** Same as [access], but also tells whether the expression has no
+      side effect, and can thus be dropped if its value is not used *)
+
   val info : ?need_loc:bool -> prop -> unit t
 
   val statement_loc : J.location -> J.location t
@@ -943,9 +1005,9 @@ end = struct
   let info ?(need_loc = false) prop st =
     (), { st with prop = or_p st.prop prop; need_loc = need_loc || st.need_loc }
 
-  let access ~ctx x st =
+  let access_with_prop ~ctx x st =
     let (prop, c, loc), queue = Q.access_queue ~live:ctx.Ctx.live st.queue x in
-    ( c
+    ( (c, fst prop)
     , { st with
         prop = or_p st.prop prop
       ; queue
@@ -954,6 +1016,18 @@ end = struct
           | None -> loc
           | _ -> st.loc)
       } )
+
+  let access ~ctx x st =
+    let (c, _), st = access_with_prop ~ctx x st in
+    c, st
+
+  let access_pure ~ctx x st =
+    let (c, prop), st = access_with_prop ~ctx x st in
+    ( ( c
+      , match prop with
+        | Const | Mutable -> true
+        | Mutator | Flush -> false )
+    , st )
 
   let access' ~ctx x =
     match x with
@@ -1015,6 +1089,13 @@ type state =
   ; visited_blocks : Addr.Set.t ref
   ; ctx : Ctx.t
   ; cloc : Parse_info.t option
+  ; exn_base : exn_ctx  (** Outside handlers *)
+  ; trap_scopes : Addr.t Addr.Hashtbl.t
+        (** For blocks in the body of a handler, the entry block of
+            the body of the innermost such handler *)
+  ; handlers : exn_ctx Addr.Hashtbl.t
+        (** The [Handler] context of a handler, by the entry block of
+            its body *)
   }
 
 module DTree = struct
@@ -1084,14 +1165,19 @@ module DTree = struct
         with Not_found -> (
           (* do we have to split again ? *)
           (* we count the number of cases, default/last case count for one *)
-          let nbcases =
-            ref 1
-            (* default case *)
-          in
+          let nbcases = ref 1 (* default case *) in
+          let min_case = ref max_int and max_case = ref min_int in
           for i = 0 to array_len - 2 do
-            nbcases := !nbcases + List.length (snd array_norm.(i))
+            let l = snd array_norm.(i) in
+            nbcases := !nbcases + List.length l;
+            List.iter l ~f:(fun i ->
+                min_case := min !min_case i;
+                max_case := max !max_case i)
           done;
-          if !nbcases <= m
+          (* JavaScriptCore only uses a jump table when the case values
+             span at most 1000 (CaseBlockNode::tryTableSwitch); above that,
+             its interpreter scans the list of cases. *)
+          if !nbcases <= m && !max_case - !min_case <= 1000
           then Switch (Array.map array_norm ~f:(fun (x, l) -> l, x))
           else
             let h = (up + low) / 2 in
@@ -1134,11 +1220,39 @@ module DTree = struct
     loop 0 a
 end
 
-let build_graph ctx pc cloc =
+let build_graph ctx ~exn_base pc cloc =
   let visited_blocks = ref Addr.Set.empty in
   let structure = Structure.build_graph ctx.Ctx.blocks pc in
   let dom = Structure.dominator_tree structure in
-  { visited_blocks; structure; dom; ctx; cloc }
+  (* Raising an exception in the body of a handler jumps to the
+     handler. This is also valid with effects: the handlers which
+     remain are compiled to [try] statements. Which handler a block
+     belongs to is determined as in [Raising_calls], so that both
+     agree. A block in the scope of a handler is always compiled
+     within the corresponding [try] statement. *)
+  let trap_scopes = Addr.Hashtbl.create 16 in
+  if Config.Flag.exn_sentinel ()
+  then
+    Code.iter_trap_scopes ctx.Ctx.blocks pc ~f:(fun pc traps ->
+        match traps with
+        | body_pc :: _ -> Addr.Hashtbl.replace trap_scopes pc body_pc
+        | [] -> ());
+  { visited_blocks
+  ; structure
+  ; dom
+  ; ctx
+  ; cloc
+  ; exn_base
+  ; trap_scopes
+  ; handlers = Addr.Hashtbl.create 4
+  }
+
+(* Set how exceptions are signaled in block [pc] *)
+let set_exn_ctx st pc =
+  st.ctx.Ctx.exn_ctx :=
+    match Addr.Hashtbl.find_opt st.trap_scopes pc with
+    | Some body_pc -> Addr.Hashtbl.find st.handlers body_pc
+    | None -> st.exn_base
 
 (****)
 
@@ -1255,98 +1369,147 @@ let parallel_renaming ctx loc back_edge params args continuation queue =
 let apply_fun_raw =
   let cps_field = Utf8_string.of_string_exn "cps" in
   fun ctx f params exact trampolined cps loc ->
-    let apply_directly f params =
-      (* Make sure we are performing a regular call, not a (slower)
-         method call *)
-      match f with
-      | J.EAccess _ | J.EDot _ ->
-          J.call (J.dot f (Utf8_string.of_string_exn "call")) (s_var "null" :: params) loc
-      | _ -> J.call f params loc
+    (* With double translation, a function may be a (direct-style, CPS)
+       closure pair *)
+    let double_translation_cps =
+      match Config.effects () with
+      | `Double_translation -> cps
+      | `Cps | `Disabled -> false
+      | `Jspi | `Native -> assert false
     in
-    let has_arity real_closure n =
+    (* A call shape which repeats the function and the arguments must
+       first bind them to variables, so that a function literal passed
+       as argument, such as a continuation, is not duplicated *)
+    let bind f params =
+      let bind e decls =
+        match e with
+        | J.EVar _ | J.ENum _ -> e, decls
+        | _ ->
+            let x = J.V (Var.fresh ()) in
+            J.EVar x, (J.variable_declaration [ x, (e, loc) ], loc) :: decls
+      in
+      let params, decls =
+        List.fold_right params ~init:([], []) ~f:(fun e (params, decls) ->
+            let e, decls = bind e decls in
+            e :: params, decls)
+      in
+      let f, decls = bind f decls in
+      f, params, decls
+    in
+    (* Bind [f.cps], the CPS version of a closure pair, which is used
+       several times *)
+    let bind_cps_version f decls =
+      let c = J.V (Var.fresh_n "c") in
+      J.EVar c, decls @ [ J.variable_declaration [ c, (J.dot f cps_field, loc) ], loc ]
+    in
+    let apply_directly f params =
+      (* When [f] is a block field [M[i]], this is a method call. That
+         is fine: [f] is then a known OCaml function, which ignores
+         [this] (an unknown function is first bound to a variable, see
+         [bind]). And unlike [M[i].call(null, x)], it lets V8 inline the
+         callee (see compiler/perf-notes/call). *)
+      J.call f params loc
+    in
+    let has_arity closure n =
       let l = Utf8_string.of_string_exn "l" in
       J.EBin
         ( J.EqEqEq
         , J.ECond
-            ( J.EBin (J.Ge, J.dot real_closure l, int 0)
-            , J.dot real_closure l
+            ( J.EBin (J.Ge, J.dot closure l, int 0)
+            , J.dot closure l
             , J.EBin
-                ( J.Eq
-                , J.dot real_closure l
-                , J.dot real_closure (Utf8_string.of_string_exn "length") ) )
+                (J.Eq, J.dot closure l, J.dot closure (Utf8_string.of_string_exn "length"))
+            )
         , int n )
     in
-    let call_gen ~cps params =
-      J.call
-        (* Note: when double translation is enabled, [caml_call_gen*] functions takes a two-version function *)
-        (runtime_fun
-           ctx
-           (match Config.effects () with
-           | `Double_translation when cps -> "caml_call_gen_cps"
-           | `Double_translation | `Cps | `Disabled -> "caml_call_gen"
-           | `Jspi | `Native -> assert false))
-        [ f; J.array params ]
-        J.N
+    let n = List.length params in
+    let call_gen name f params =
+      J.call (runtime_fun ctx name) [ f; J.array params ] J.N
     in
-    let apply ~cps f params =
-      (* Adapt if [f] is a (direct-style, CPS) closure pair *)
-      let real_closure =
-        match Config.effects () with
-        | `Double_translation when cps ->
-            (* Effects enabled, CPS version, not single-version *)
-            J.EDot (f, J.ANormal, cps_field)
-        | `Cps | `Double_translation | `Disabled -> f
-        | `Jspi | `Native -> assert false
-      in
-      (* We skip the arity check when we know that we have the right
-         number of parameters, since this test is expensive. *)
-      if exact
-      then apply_directly real_closure params
-      else
+    (* k(f(a1, ..., am)), when the arguments are a1, ..., am and the
+       continuation k (n = m + 1) *)
+    let direct_with_continuation f params =
+      let k = List.nth params (n - 1) in
+      J.call k [ apply_directly f (fst (List.take (n - 1) params)) ] J.N
+    in
+    (* When supporting effect, we systematically perform tailcall
+       optimization. To implement it, we check the stack depth and
+       bounce to a trampoline if needed, to avoid a stack overflow. The
+       trampoline then performs the call in an shorter stack:
+         caml_stack_check_depth()
+         ? <call>
+         : caml_trampoline_return(f, [a1, ..., an], cps ? 0 : 1) *)
+    let trampoline f params call =
+      if trampolined
+      then (
+        assert (cps_transform ());
         J.ECond
-          ( has_arity real_closure (List.length params)
-          , apply_directly real_closure params
-          , call_gen ~cps params )
+          ( J.call (runtime_fun ctx "caml_stack_check_depth") [] loc
+          , call
+          , J.call
+              (runtime_fun ctx "caml_trampoline_return")
+              [ f; J.array params; (if cps then zero else one) ]
+              loc ))
+      else call
     in
-    let apply =
-      match Config.effects () with
-      | `Double_translation when cps ->
-          let n = List.length params in
-          let k = List.nth params (n - 1) in
-          let direct_params = fst (List.take (n - 1) params) in
-          (* A function without CPS version cannot perform an effect,
-             so it can be called in direct style. But if it is
-             applied to too many arguments, the closure it returns
-             may have a CPS version, and must then be applied in CPS:
-             [caml_call_gen_cps] takes care of this. *)
-          let direct =
-            if exact
-            then J.call k [ apply_directly f direct_params ] J.N
-            else
-              J.ECond
-                ( has_arity f (n - 1)
-                , J.call k [ apply_directly f direct_params ] J.N
-                , call_gen ~cps:true params )
-          in
-          J.ECond (J.EDot (f, J.ANormal, cps_field), apply ~cps:true f params, direct)
-      | `Double_translation | `Cps | `Disabled -> apply ~cps f params
-      | `Jspi | `Native -> assert false
-    in
-    if trampolined
-    then (
-      assert (cps_transform ());
-      (* When supporting effect, we systematically perform tailcall
-         optimization. To implement it, we check the stack depth and
-         bounce to a trampoline if needed, to avoid a stack overflow.
-         The trampoline then performs the call in an shorter stack. *)
-      J.ECond
-        ( J.call (runtime_fun ctx "caml_stack_check_depth") [] loc
-        , apply
-        , J.call
-            (runtime_fun ctx "caml_trampoline_return")
-            [ f; J.array params; (if cps then zero else one) ]
-            loc ))
-    else apply
+    (* We skip the arity check when we know that we have the right
+       number of parameters, since this test is expensive.
+
+       With double translation, a function without CPS version cannot
+       perform an effect, so it can be called in direct style. But if
+       it is applied to too many arguments, the closure it returns may
+       have a CPS version, and must then be applied in CPS:
+       [caml_call_gen_cps], which takes a closure pair, takes care of
+       this. *)
+    match double_translation_cps, exact with
+    | false, true ->
+        (* f(a1, ..., an)
+           Only the trampoline repeats the function and the arguments *)
+        let f, params, decls = if trampolined then bind f params else f, params, [] in
+        trampoline f params (apply_directly f params), decls
+    | false, false ->
+        (* f.l === n ? f(a1, ..., an) : caml_call_gen(f, [a1, ..., an]) *)
+        let f, params, decls = bind f params in
+        ( trampoline
+            f
+            params
+            (J.ECond
+               (has_arity f n, apply_directly f params, call_gen "caml_call_gen" f params))
+        , decls )
+    | true, true ->
+        (* f.cps ? f.cps(a1, ..., am, k) : k(f(a1, ..., am)) *)
+        let f, params, decls = bind f params in
+        let f_cps, decls = bind_cps_version f decls in
+        ( trampoline
+            f
+            params
+            (J.ECond
+               (f_cps, apply_directly f_cps params, direct_with_continuation f params))
+        , decls )
+    | true, false ->
+        (* f.cps
+           ? (f.cps.l === m + 1
+              ? f.cps(a1, ..., am, k)
+              : caml_call_gen_cps(f, [a1, ..., am, k]))
+           : (f.l === m
+              ? k(f(a1, ..., am))
+              : caml_call_gen_cps(f, [a1, ..., am, k])) *)
+        let f, params, decls = bind f params in
+        let f_cps, decls = bind_cps_version f decls in
+        ( trampoline
+            f
+            params
+            (J.ECond
+               ( f_cps
+               , J.ECond
+                   ( has_arity f_cps n
+                   , apply_directly f_cps params
+                   , call_gen "caml_call_gen_cps" f params )
+               , J.ECond
+                   ( has_arity f (n - 1)
+                   , direct_with_continuation f params
+                   , call_gen "caml_call_gen_cps" f params ) ))
+        , decls )
 
 let generate_apply_fun ctx { arity; exact; trampolined; in_cps } =
   let f' = Var.fresh_n "f" in
@@ -1359,15 +1522,11 @@ let generate_apply_fun ctx { arity; exact; trampolined; in_cps } =
   in
   let f' = J.EVar f in
   let params' = List.map params ~f:(fun x -> J.EVar x) in
+  let e, decls = apply_fun_raw ctx f' params' exact trampolined in_cps J.N in
+  (* The function and the arguments are already variables: this only
+     binds the CPS version of the function, with double translation *)
   J.EFun
-    ( None
-    , J.fun_
-        (f :: params)
-        [ ( J.Return_statement
-              (Some (apply_fun_raw ctx f' params' exact trampolined in_cps J.N), J.N)
-          , J.N )
-        ]
-        J.N )
+    (None, J.fun_ (f :: params) (decls @ [ J.Return_statement (Some e, J.N), J.N ]) J.N)
 
 let apply_fun ctx f params exact trampolined in_cps loc =
   (* We always go through an intermediate function when doing CPS
@@ -1385,7 +1544,7 @@ let apply_fun ctx f params exact trampolined in_cps loc =
         { arity = List.length params; exact; trampolined; in_cps }
         ctx.Ctx.share
     in
-    J.call y (f :: params) loc
+    J.call y (f :: params) loc, []
 
 (****)
 
@@ -1506,16 +1665,20 @@ let _ =
     `Pure
     (fun cx cy _ ->
       match cx, cy with
-      | J.EBin (J.Minus, cz, J.ENum n), J.ENum m ->
-          to_int (J.EBin (J.Plus, cz, J.ENum (J.Num.add m (J.Num.neg n))))
+      | J.EBin (J.Minus, cz, J.ENum n), J.ENum m -> (
+          match J.Num.add m (J.Num.neg n) with
+          | Some k -> to_int (J.EBin (J.Plus, cz, J.ENum k))
+          | None -> to_int (plus_int cx cy))
       | _ -> to_int (plus_int cx cy));
   register_bin_prims
     [ "%int_sub"; "caml_int32_sub"; "caml_nativeint_sub" ]
     `Pure
     (fun cx cy _ ->
       match cx, cy with
-      | J.EBin (J.Minus, cz, J.ENum n), J.ENum m ->
-          to_int (J.EBin (J.Minus, cz, J.ENum (J.Num.add n m)))
+      | J.EBin (J.Minus, cz, J.ENum n), J.ENum m -> (
+          match J.Num.add n m with
+          | Some k -> to_int (J.EBin (J.Minus, cz, J.ENum k))
+          | None -> to_int (J.EBin (J.Minus, cx, cy)))
       | _ -> to_int (J.EBin (J.Minus, cx, cy)));
   register_bin_prim "%direct_int_mul" `Pure (fun cx cy _ ->
       to_int (J.EBin (J.Mul, cx, cy)));
@@ -1549,8 +1712,11 @@ let _ =
       let e = J.EBin (J.Lsr, cx, cy) in
       match cy with
       | J.ENum n
-        when let n = Targetint.to_int32 (J.Num.to_targetint n) in
-             Int32.(n >= 1l && n <= 31l) ->
+        when match J.Num.to_targetint_opt n with
+             | Some n ->
+                 let n = Targetint.to_int32 n in
+                 Int32.(n >= 1l && n <= 31l)
+             | None -> false ->
           (* The result is in [0, 2^31) *)
           e
       | _ -> to_int e);
@@ -1613,6 +1779,11 @@ let _ =
   (* [caml_js_get] can have side effect, we declare it as mutator.
      see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Functions/get *)
   register_bin_prim "caml_js_get" `Mutator (fun cx cy _ -> J.EAccess (cx, ANormal, cy));
+  (* The body of a wrapped raising function (see [Raising_calls]) *)
+  register_un_prim "%caml_raising_body" `Mutable (fun cx _ ->
+      J.dot cx (Utf8_string.of_string_exn "r"));
+  register_bin_prim "%caml_set_raising_body" `Mutator (fun cx cy _ ->
+      J.EBin (J.Eq, J.dot cx (Utf8_string.of_string_exn "r"), cy));
   register_bin_prim "caml_js_delete" `Mutator (fun cx cy _ ->
       J.EUn (J.Delete, J.EAccess (cx, ANormal, cy)));
   register_un_prim "caml_js_typeof" `Mutator (fun cx _ -> J.EUn (J.Typeof, cx))
@@ -1620,26 +1791,125 @@ let _ =
 (****)
 (* when raising ocaml exception and [improved_stacktrace] is enabled,
    tag the ocaml exception with a Javascript error (that contain js stacktrace).
-   {[ throw e ]}
+   {[ e ]}
    becomes
-   {[ throw (caml_exn_with_js_backtrace(e,false)) ]}
+   {[ caml_maybe_attach_backtrace(e,false) ]}
 *)
-let throw_statement ctx cx k loc =
+let attach_backtrace ctx cx k loc =
   match (k : [ `Normal | `Reraise | `Notrace ]) with
-  | `Notrace -> [ J.Throw_statement cx, loc ]
+  | `Notrace -> cx
   | (`Normal | `Reraise) as m ->
       let force =
         match m with
-        | `Normal -> true
-        | `Reraise -> false
+        | `Normal -> 1
+        | `Reraise -> 0
       in
-      [ ( J.Throw_statement
-            (J.call
-               (Share.get_prim (runtime_fun ctx) "caml_maybe_attach_backtrace" ctx.share)
-               [ cx; (if force then int 1 else int 0) ]
-               loc)
+      J.call
+        (Share.get_prim (runtime_fun ctx) "caml_maybe_attach_backtrace" ctx.share)
+        [ cx; int force ]
+        loc
+
+(* An exception is raised by calling a runtime function which performs the
+   throw, and attaches a backtrace if needed: [caml_raise_exn(e);]. As far
+   as the JavaScript syntax goes, control continues after the call. This is
+   harmless: the code generator knows that it does not (the [never] flag of
+   [compile_conditional]), and the analyses performed on the generated
+   code just see more paths than there are.
+
+   Throwing from a small dedicated function is cheaper than an inline
+   [throw]: V8 computes the source location of each throw, which takes a
+   time proportional to the size of the code preceding the throw in the
+   function (see compiler/perf-notes/raise-function).
+
+   When [inline] is set, we use a [throw] statement instead. This is for
+   functions which do nothing but raise an exception, such as [failwith]:
+   they are already small dedicated functions, and going through a second
+   one would only add the cost of a call. *)
+let throw_statement ~inline ctx cx k loc =
+  let call name args =
+    [ ( J.Expression_statement
+          (J.call (Share.get_prim (runtime_fun ctx) name ctx.share) args loc)
+      , loc )
+    ]
+  in
+  match (k : [ `Normal | `Reraise | `Notrace ]), cx with
+  | _ when inline -> [ J.Throw_statement (attach_backtrace ctx cx k loc), loc ]
+  (* [raise (E arg)]: the exception is also built by the runtime function *)
+  | `Normal, J.EArr [ J.Element (J.ENum tag); J.Element exn; J.Element arg ]
+    when J.Num.is_zero tag -> call "caml_raise_exn_with_arg" [ exn; arg ]
+  | `Normal, _ -> call "caml_raise_exn" [ cx ]
+  | `Reraise, _ -> call "caml_reraise_exn" [ cx ]
+  | `Notrace, _ -> call "caml_raise_exn_notrace" [ cx ]
+
+let take_exn ctx =
+  J.call (Share.get_prim (runtime_fun ctx) "caml_take_exn" ctx.Ctx.share) [] J.N
+
+(* Jump to the enclosing handler, with exception [cx]. When the
+   exception is not used, [cx] is only evaluated if it is not [pure]. *)
+let break_to_handler ~label ~exn ~used ~pure cx loc =
+  used := true;
+  (match exn with
+    | Some x -> [ J.variable_declaration [ J.V x, (cx, loc) ], loc ]
+    | None -> if pure then [] else [ J.Expression_statement cx, loc ])
+  @ [ J.Break_statement (Some label), J.N ]
+
+(* Raise exception [cx] *)
+let raise_statement ~inline ctx x ~pure cx k loc =
+  match !(ctx.Ctx.exn_ctx) with
+  | Throw -> throw_statement ~inline ctx cx k loc
+  | Return_sentinel when Var.Set.mem x ctx.Ctx.raising.cold_raises ->
+      throw_statement ~inline ctx cx k loc
+  | Return_sentinel ->
+      [ ( J.Return_statement
+            ( Some
+                (J.call
+                   (Share.get_prim (runtime_fun ctx) "caml_raise_sentinel" ctx.Ctx.share)
+                   [ attach_backtrace ctx cx k loc ]
+                   loc)
+            , loc )
         , loc )
       ]
+  | Handler { label; exn; used } ->
+      (* [cx] is only dropped if it has no side effect and there is no
+         backtrace to attach *)
+      let pure =
+        pure
+        &&
+        match k with
+        | `Notrace -> true
+        | `Normal | `Reraise -> false
+      in
+      break_to_handler ~label ~exn ~used ~pure (attach_backtrace ctx cx k loc) loc
+
+(* Test whether the call to a raising function whose result is bound
+   to [x] raised an exception *)
+let check_sentinel ctx x loc =
+  let cond =
+    J.EBin
+      ( J.EqEqEq
+      , J.EVar (J.V x)
+      , Share.get_prim (runtime_fun ctx) "caml_exn_sentinel" ctx.Ctx.share )
+  in
+  let exit =
+    match !(ctx.Ctx.exn_ctx) with
+    | Throw when !(ctx.Ctx.single_block) ->
+        (* The wrapper of a raising function: a small dedicated function *)
+        [ J.Throw_statement (take_exn ctx), loc ]
+    | Throw ->
+        (* The exception is thrown by a runtime function, as when it is
+           raised (see [throw_statement]) *)
+        [ ( J.Expression_statement
+              (J.call
+                 (Share.get_prim (runtime_fun ctx) "caml_raise_pending_exn" ctx.Ctx.share)
+                 []
+                 loc)
+          , loc )
+        ]
+    | Return_sentinel -> [ J.Return_statement (Some (J.EVar (J.V x)), loc), loc ]
+    | Handler { label; exn; used } ->
+        break_to_handler ~label ~exn ~used ~pure:false (take_exn ctx) loc
+  in
+  J.If_statement (cond, Js_simpl.block exit, None), loc
 
 let remove_unused_tail_args ctx exact trampolined args =
   if exact && not trampolined
@@ -1674,7 +1944,7 @@ let rec translate_expr ctx loc x e level : (_ * J.statement_list) Expr_builder.t
       let in_cps = Var.Set.mem x ctx.Ctx.in_cps in
       let* args = list_map (access ~ctx) args in
       let* f = access ~ctx f in
-      return (apply_fun ctx f args exact trampolined in_cps loc, [])
+      return (apply_fun ctx f args exact trampolined in_cps loc)
   | Block (tag, a, array_or_not, _mut, desc) ->
       let* contents =
         list_map
@@ -1684,7 +1954,8 @@ let rec translate_expr ctx loc x e level : (_ * J.statement_list) Expr_builder.t
               match cx with
               | J.EVar (J.V v) ->
                   if Var.equal v ctx.deadcode_sentinel
-                  then J.ElementHole
+                  then (* Not a hole: V8 would make the array holey *)
+                    J.Element (int 0)
                   else J.Element cx
               | _ -> J.Element cx
             in
@@ -1704,7 +1975,14 @@ let rec translate_expr ctx loc x e level : (_ * J.statement_list) Expr_builder.t
   | Closure (args, ((pc, _) as cont), (_, cloc)) ->
       let loc = source_location cloc in
       let fv = Addr.Map.find pc ctx.freevars in
-      let clo = compile_closure ctx cont cloc in
+      let clo =
+        compile_closure
+          ctx
+          ~exn_base:
+            (if Var.Set.mem x ctx.raising.raising_funcs then Return_sentinel else Throw)
+          cont
+          cloc
+      in
       let clo =
         J.EFun
           ( None
@@ -1969,14 +2247,24 @@ let rec translate_expr ctx loc x e level : (_ * J.statement_list) Expr_builder.t
             let* cy = access' ~ctx y in
             let* cz = access' ~ctx z in
             return
-              (match int_test_zero ctx x ~int_only cy cz with
+              (match
+                 int_test_zero
+                   ctx
+                   x
+                   ~usable:Bool_context.is_bool_context_only
+                   ~int_only
+                   cy
+                   cz
+               with
               | Some e -> Js_simpl.enot e
               | None -> maybe_bool ctx x (J.EBin (J.EqEqEq, cy, cz)))
         | Neq { int_only }, [ y; z ] ->
             let* cy = access' ~ctx y in
             let* cz = access' ~ctx z in
             return
-              (match int_test_zero ctx x ~int_only cy cz with
+              (match
+                 int_test_zero ctx x ~usable:Bool_context.is_test_only ~int_only cy cz
+               with
               | Some e -> e
               | None -> maybe_bool ctx x (J.EBin (J.NotEqEq, cy, cz)))
         | IsInt _, [ y ] ->
@@ -2002,6 +2290,17 @@ and translate_instr ctx expr_queue loc instr =
          let* () = info mutator_p in
          let* loc = statement_loc loc in
          return [ J.Expression_statement (J.EBin (J.Eq, J.EVar (J.V x), cy)), loc ])
+  | Let (x, (Apply _ as e)) when Var.Set.mem x ctx.Ctx.raising.raising_calls ->
+      flush_queue
+        expr_queue
+        loc
+        (let* ce, instrs = translate_expr ctx loc x e 0 in
+         let* loc = statement_loc loc in
+         return
+           (instrs
+           @ [ J.variable_declaration [ J.V x, (ce, loc) ], loc
+             ; check_sentinel ctx x loc
+             ]))
   | Let (x, e) -> (
       let e' = translate_expr ctx loc x e 0 in
       match ctx.Ctx.live.(Var.idx x), e with
@@ -2284,16 +2583,16 @@ and compile_block st loc (queue : Q.queue) (pc : Addr.t) scope_stack ~fall_throu
             compile_block_no_loop st loc queue pc scope_stack ~fall_through:(Block pc)
           in
           if debug () then Format.eprintf "}@]@,";
-          let for_loop =
-            J.For_statement (J.Left None, None, None, Js_simpl.block body), loc
-          in
           let label = if !lab_used then Some lab else None in
+          let for_loop, after =
+            Js_simpl.loop ~label ~has_break:!exit_branch_used body loc
+          in
           let for_loop =
             match label with
             | None -> for_loop
             | Some label -> J.Labelled_statement (label, for_loop), J.N
           in
-          (not !exit_branch_used) && never_body, [ for_loop ]
+          (not !exit_branch_used) && never_body, for_loop :: after
         in
         never_body, body
 
@@ -2307,6 +2606,7 @@ and compile_block_no_loop st loc queue (pc : Addr.t) ~fall_through scope_stack =
   if debug () then Format.eprintf "Compiling block %d@;" pc;
   st.visited_blocks := Addr.Set.add pc !(st.visited_blocks);
   let block = Addr.Map.find pc st.ctx.blocks in
+  set_exn_ctx st pc;
   let loc, seq, queue = translate_instrs st.ctx loc queue block.body in
   let nbbranch =
     match block.branch with
@@ -2329,7 +2629,9 @@ and compile_block_no_loop st loc queue (pc : Addr.t) ~fall_through scope_stack =
   in
   let rec loop ~scope_stack ~fall_through l =
     match l with
-    | [] -> compile_conditional st queue ~fall_through loc block.branch scope_stack
+    | [] ->
+        set_exn_ctx st pc;
+        compile_conditional st queue ~fall_through loc block.branch scope_stack
     | x :: xs ->
         let l = J.Label.fresh () in
         let used = ref false in
@@ -2442,8 +2744,21 @@ and compile_block_no_loop st loc queue (pc : Addr.t) ~fall_through scope_stack =
   in
   never_after, seq @ after
 
-and compile_decision_tree kind st scope_stack loc_before cx loc_after dtree ~fall_through
-    =
+and compile_decision_tree
+    kind
+    st
+    scope_stack
+    queue
+    loc_before
+    cx
+    loc_after
+    dtree
+    ~fall_through =
+  (* The pending pure expressions which are only used as an argument of
+     a single branch are evaluated in this branch. Since they are used
+     only once, they can be inlined there. The other expressions are
+     returned, to be evaluated before the conditional. *)
+  let queue = ref queue in
   (* Some changes here may require corresponding changes
      in function [DTree.fold_cont] above. *)
   let rec loop loc cx scope_stack : _ -> bool * _ = function
@@ -2458,8 +2773,10 @@ and compile_decision_tree kind st scope_stack loc_before cx loc_after dtree ~fal
                 ~pp_sep:(fun fmt () -> Format.pp_print_string fmt ", ")
                 (fun fmt pc -> Format.fprintf fmt "%d" pc))
             l;
+        let branch_queue, rem = Q.extract !queue (snd cont) in
+        queue := rem;
         let never, code =
-          compile_branch st loc_after Q.empty cont scope_stack ~fall_through
+          compile_branch st loc_after branch_queue cont scope_stack ~fall_through
         in
         if debug () then Format.eprintf "}@]@;";
         never, code
@@ -2537,7 +2854,7 @@ and compile_decision_tree kind st scope_stack loc_before cx loc_after dtree ~fal
         J.EVar v, [ J.variable_declaration [ v, (cx, loc_before) ], J.N ], loc_after
   in
   let never, code = loop loc cx scope_stack dtree in
-  never, binds @ code
+  never, binds @ code, !queue
 
 and compile_conditional st queue ~fall_through loc last scope_stack : _ * _ =
   (if debug ()
@@ -2577,9 +2894,11 @@ and compile_conditional st queue ~fall_through loc last scope_stack : _ * _ =
     | Raise (x, k) ->
         let open Expr_builder in
         let instrs =
-          let* cx = access ~ctx x in
+          let* cx, pure = access_pure ~ctx x in
           let* loc = statement_loc loc in
-          return (throw_statement st.ctx cx k loc)
+          (* A function made of a single block does nothing but raise *)
+          let inline = Addr.Set.cardinal (Structure.get_nodes st.structure) = 1 in
+          return (raise_statement ~inline st.ctx x ~pure cx k loc)
         in
         true, flush_all queue loc instrs
     | Stop ->
@@ -2589,48 +2908,107 @@ and compile_conditional st queue ~fall_through loc last scope_stack : _ * _ =
         true, Q.flush_all queue loc [ J.Return_statement (e_opt, loc), loc ]
     | Branch cont -> compile_branch st loc queue cont scope_stack ~fall_through
     | Pushtrap (c1, x, e1) ->
+        let label = J.Label.fresh () in
+        let used = ref false in
+        let exn = if st.ctx.Ctx.live.(Var.idx x) = 0 then None else Some x in
+        Addr.Hashtbl.replace st.handlers (fst c1) (Handler { label; exn; used });
         let never_body, body =
           compile_branch st J.N Q.empty c1 scope_stack ~fall_through
         in
         if debug () then Format.eprintf "@,}@]@,@[<hv 2>catch {@;";
-        let exn_var, never_handler, handler =
-          match st.ctx.Ctx.live.(Var.idx x) with
-          | 0 ->
-              let never_handler, handler =
-                compile_branch st J.U Q.empty e1 scope_stack ~fall_through
-              in
-              x, never_handler, handler
-          | n ->
-              let handler_var = Code.Var.fork x in
-              let wrapped_exn =
-                J.call
-                  (Share.get_prim
-                     (runtime_fun st.ctx)
-                     "caml_wrap_exception"
-                     st.ctx.Ctx.share)
-                  [ J.EVar (J.V handler_var) ]
-                  J.N
-              in
-              let instrs, queue =
-                if List.mem ~eq:Var.equal x (snd e1)
-                then (
-                  assert (n = 1);
-                  Q.enqueue Q.empty const_p x wrapped_exn J.U None [])
-                else
-                  [ J.variable_declaration [ J.V x, (wrapped_exn, J.U) ], J.N ], Q.empty
-              in
-              let never_handler, handler =
-                compile_branch st J.U queue e1 scope_stack ~fall_through
-              in
-              handler_var, never_handler, instrs @ handler
-        in
-        ( never_body && never_handler
-        , Q.flush_all
-            queue
-            loc
-            [ ( J.Try_statement (body, Some (Some (J.param' (J.V exn_var)), handler), None)
-              , loc )
-            ] )
+        if !used
+        then
+          (* The handler is reached both from the [catch] clause and by
+             breaking out of the [try] statement:
+             {[
+               a: {
+                 label: try { body; break a } catch (e) { var x = wrap(e) }
+                 handler
+               }
+             ]}
+             The outer block is only needed when the body can complete
+             normally. *)
+          let handler_var = Code.Var.fork x in
+          let catch_body =
+            match exn with
+            | None -> []
+            | Some x ->
+                [ ( J.variable_declaration
+                      [ ( J.V x
+                        , ( J.call
+                              (Share.get_prim
+                                 (runtime_fun st.ctx)
+                                 "caml_wrap_exception"
+                                 st.ctx.Ctx.share)
+                              [ J.EVar (J.V handler_var) ]
+                              J.N
+                          , J.U ) )
+                      ]
+                  , J.N )
+                ]
+          in
+          let never_handler, handler =
+            compile_branch st J.U Q.empty e1 scope_stack ~fall_through
+          in
+          let outer = J.Label.fresh () in
+          let body =
+            if never_body then body else body @ [ J.Break_statement (Some outer), J.N ]
+          in
+          let code =
+            ( J.Labelled_statement
+                ( label
+                , ( J.Try_statement
+                      (body, Some (Some (J.param' (J.V handler_var)), catch_body), None)
+                  , loc ) )
+            , loc )
+            :: handler
+          in
+          let code =
+            if never_body
+            then code
+            else [ J.Labelled_statement (outer, (J.Block code, J.N)), J.N ]
+          in
+          never_body && never_handler, Q.flush_all queue loc code
+        else
+          let exn_var, never_handler, handler =
+            match st.ctx.Ctx.live.(Var.idx x) with
+            | 0 ->
+                let never_handler, handler =
+                  compile_branch st J.U Q.empty e1 scope_stack ~fall_through
+                in
+                x, never_handler, handler
+            | n ->
+                let handler_var = Code.Var.fork x in
+                let wrapped_exn =
+                  J.call
+                    (Share.get_prim
+                       (runtime_fun st.ctx)
+                       "caml_wrap_exception"
+                       st.ctx.Ctx.share)
+                    [ J.EVar (J.V handler_var) ]
+                    J.N
+                in
+                let instrs, queue =
+                  if List.mem ~eq:Var.equal x (snd e1)
+                  then (
+                    assert (n = 1);
+                    Q.enqueue Q.empty const_p x wrapped_exn J.U None [])
+                  else
+                    [ J.variable_declaration [ J.V x, (wrapped_exn, J.U) ], J.N ], Q.empty
+                in
+                let never_handler, handler =
+                  compile_branch st J.U queue e1 scope_stack ~fall_through
+                in
+                handler_var, never_handler, instrs @ handler
+          in
+          ( never_body && never_handler
+          , Q.flush_all
+              queue
+              loc
+              [ ( J.Try_statement
+                    (body, Some (Some (J.param' (J.V exn_var)), handler), None)
+                , loc )
+              ] )
     | Poptrap cont ->
         (* The code generated for the branch is part of the [try] body,
            so pending expressions can be evaluated there. *)
@@ -2641,11 +3019,12 @@ and compile_conditional st queue ~fall_through loc last scope_stack : _ * _ =
         in
         (* We keep track of the location [loc_before] before the
            expression is evaluated and of the location after [loc]. *)
-        let never, b =
+        let never, b, queue =
           compile_decision_tree
             "Bool"
             st
             scope_stack
+            queue
             ~fall_through
             loc_before
             cx
@@ -2659,11 +3038,12 @@ and compile_conditional st queue ~fall_through loc last scope_stack : _ * _ =
         in
         (* We keep track of the location [loc_before] before the
            expression is evaluated and of the location after [loc]. *)
-        let never, code =
+        let never, code, queue =
           compile_decision_tree
             "Int"
             st
             scope_stack
+            queue
             ~fall_through
             loc_before
             cx
@@ -2752,9 +3132,12 @@ and compile_branch st loc queue ((pc, _) as cont) scope_stack ~fall_through : bo
                 ] )
         | None -> compile_block st loc queue pc scope_stack ~fall_through)
 
-and compile_closure ctx (pc, args) (cloc : Parse_info.t option) =
-  let st = build_graph ctx pc cloc in
+and compile_closure ctx ~exn_base (pc, args) (cloc : Parse_info.t option) =
+  let exn_ctx = !(ctx.Ctx.exn_ctx) in
+  let single_block = !(ctx.Ctx.single_block) in
+  let st = build_graph ctx ~exn_base pc cloc in
   let current_blocks = Structure.get_nodes st.structure in
+  ctx.Ctx.single_block := Addr.Set.cardinal current_blocks = 1;
   if debug () then Format.eprintf "@[<hv 2>closure {@;";
   let scope_stack = [] in
   let start_loc =
@@ -2772,6 +3155,8 @@ and compile_closure ctx (pc, args) (cloc : Parse_info.t option) =
     Format.eprintf "Some blocks not compiled %s!@." (string_of_set missing);
     assert false);
   if debug () then Format.eprintf "}@]@;";
+  ctx.Ctx.exn_ctx := exn_ctx;
+  ctx.Ctx.single_block := single_block;
   res
 
 and collect_closures loc l =
@@ -2840,7 +3225,7 @@ let generate_shared_value ctx =
 
 let compile_program ctx pc =
   if debug () then Format.eprintf "@[<v 2>";
-  let res = compile_closure ctx (pc, []) None in
+  let res = compile_closure ctx ~exn_base:Throw (pc, []) None in
   let res = generate_shared_value ctx @ res in
   if debug () then Format.eprintf "@]@.";
   res
@@ -2851,6 +3236,7 @@ let f
     ~live_vars
     ~trampolined_calls
     ~in_cps
+    ~raising
     ~should_export
     ~warn_on_unhandled_effect
     ~deadcode_sentinel =
@@ -2873,6 +3259,7 @@ let f
       ~freevars
       ~in_cps
       ~bool_context
+      ~raising
       p.blocks
       live_vars
       trampolined_calls
@@ -2907,3 +3294,5 @@ let init () =
   List.iter [ "caml_js_equals"; "caml_js_strict_equals" ] ~f:(fun name ->
       Primitive.register name `Mutable None None);
   Primitive.register "caml_js_instanceof" `Mutator None None
+
+let smaller_in_base64 = String_constant.smaller_in_base64

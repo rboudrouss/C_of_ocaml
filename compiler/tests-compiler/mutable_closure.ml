@@ -156,16 +156,15 @@ let%expect_test _ =
       direct[1] = [0, f(i), _b_];
       let f$2 = f;
       indirect[1] = [0, function(param){return f$2(i$0);}, indirect[1]];
-      _b_ = i + 1 | 0;
       if(3 === i) break;
-      i = _b_;
+      i = i + 1 | 0;
      }
      var
       indirect$0 =
         caml_call2(list_map, function(f){return caml_call1(f, 0);}, indirect[1]),
       direct$0 = direct[1];
      if(runtime.caml_equal(indirect$0, direct$0)) return 0;
-     throw caml_maybe_attach_backtrace([0, Assert_failure, _a_], 1);
+     caml_raise_exn_with_arg(Assert_failure, _a_);
     }
     //end
     |}]

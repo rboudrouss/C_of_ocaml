@@ -41,14 +41,12 @@ let rec fun_with_loop acc = function
     {|
     function fun_with_loop(acc$1, _a_){
      var acc = acc$1;
-     for(;;){
-      if(! _a_)
-       return caml_call1
-               (list_rev, caml_call1(list_rev, caml_call1(list_rev, acc)));
+     while(_a_){
       var xs = _a_[2], x = _a_[1], acc$0 = [0, x, acc];
       acc = acc$0;
       _a_ = xs;
      }
+     return caml_call1(list_rev, caml_call1(list_rev, caml_call1(list_rev, acc)));
     }
     //end
     |}]
@@ -91,18 +89,18 @@ let rec fun_with_loop acc = function
       if(1 === x && ! _a_[2]) break;
       var xs = _a_[2], a$2 = acc, i = 0;
       for(;;){
-       var a = [0, 1, a$2], _a_ = i + 1 | 0;
+       var a = [0, 1, a$2];
        if(10 === i){acc = [0, x, a]; _a_ = xs; break;}
        a$2 = a;
-       i = _a_;
+       i = i + 1 | 0;
       }
      }
      var a$1 = acc, i$0 = 0;
      for(;;){
-      var a$0 = [0, 1, a$1], _a_ = i$0 + 1 | 0;
+      var a$0 = [0, 1, a$1];
       if(10 === i$0) return a$0;
       a$1 = a$0;
-      i$0 = _a_;
+      i$0 = i$0 + 1 | 0;
      }
     }
     //end
@@ -126,15 +124,14 @@ let for_for_while () =
   print_fun_decl program (Some "for_for_while");
   [%expect
     {|
-    function for_for_while(_a_){
+    function for_for_while(param){
      var k = 1;
      for(;;){
       var j = 1;
       for(;;)
        if(10 <= runtime.caml_mul(k, j)){
-        _a_ = j + 1 | 0;
-        if(10 === j){_a_ = k + 1 | 0; if(10 === k) return 0; k = _a_; break;}
-        j = _a_;
+        if(10 === j){if(10 === k) return 0; k = k + 1 | 0; break;}
+        j = j + 1 | 0;
        }
        else
         id[1]++;
@@ -162,21 +159,16 @@ let for_for_while () =
   print_fun_decl program (Some "for_for_while");
   [%expect
     {|
-    function for_for_while(_a_){
+    function for_for_while(param){
      var k = 1;
      for(;;){
       var j = 1;
       for(;;)
        if(10 <= caml_div(k, j)){
-        _a_ = j + 1 | 0;
-        if(10 === j){_a_ = k + 1 | 0; if(10 === k) return 0; k = _a_; break;}
-        j = _a_;
+        if(10 === j){if(10 === k) return 0; k = k + 1 | 0; break;}
+        j = j + 1 | 0;
        }
-       else{
-        try{caml_div(k, j);}
-        catch(exn){throw caml_maybe_attach_backtrace(Stdlib[8], 1);}
-        id[1]++;
-       }
+       else{try{caml_div(k, j);}catch(exn){caml_raise_exn(Stdlib[8]);} id[1]++;}
      }
     }
     //end
@@ -254,7 +246,7 @@ let f t x =
      catch(exn){
       var exn$0 = caml_wrap_exception(exn);
       if(exn$0 === Stdlib[8]) return - 1;
-      throw caml_maybe_attach_backtrace(exn$0, 0);
+      caml_reraise_exn(exn$0);
      }
      if(val$0 && ! val$0[2]){
       var x$1 = val$0[1], x$0 = x$1;
@@ -264,13 +256,13 @@ let f t x =
         try{var val = caml_call2(Stdlib_Hashtbl[6], t, x$0);}
         catch(exn$0){
          var exn = caml_wrap_exception(exn$0);
-         if(exn !== Stdlib[3]) throw caml_maybe_attach_backtrace(exn, 0);
+         if(exn !== Stdlib[3]) caml_reraise_exn(exn);
          var _a_ = 0;
          break a;
         }
         if(val && ! val[2]){
-         var y = val[1], _a_ = y === (x$0 + 1 | 0);
-         if(_a_) break a;
+         var y = val[1];
+         if(y === (x$0 + 1 | 0)){_a_ = 1; break a;}
          x$0 = y;
          continue;
         }
@@ -435,11 +427,7 @@ let add_substitute =
     {|
     function add_substitute(b, f, s){
      var lim$1 = caml_ml_string_length(s), previous = 32, i$4 = 0;
-     for(;;){
-      if(i$4 >= lim$1){
-       var _b_ = 92 === previous ? 1 : 0;
-       return _b_ && caml_call2(add_char, b, previous);
-      }
+     while(i$4 < lim$1){
       var previous$0 = caml_string_get(s, i$4);
       if(36 === previous$0)
        if(92 === previous){
@@ -450,7 +438,7 @@ let add_substitute =
        }
        else{
         var start$0 = i$4 + 1 | 0;
-        if(lim$1 <= start$0) throw caml_maybe_attach_backtrace(Stdlib[8], 1);
+        if(lim$1 <= start$0) caml_raise_exn(Stdlib[8]);
         var opening = caml_string_get(s, start$0);
         a:
         {
@@ -463,7 +451,7 @@ let add_substitute =
            b:
            {
             if(lim$0 > i$2){
-             _b_ = caml_string_get(s, i$2);
+             var _b_ = caml_string_get(s, i$2);
              if(91 <= _b_){
               if(97 <= _b_){
                if(123 <= _b_){var stop$0 = i$2; break b;}
@@ -489,13 +477,12 @@ let add_substitute =
          if(40 === opening)
           var closing = 41;
          else{
-          if(123 !== opening)
-           throw caml_maybe_attach_backtrace([0, Assert_failure, _a_], 1);
+          if(123 !== opening) caml_raise_exn_with_arg(Assert_failure, _a_);
           closing = 125;
          }
          var lim = caml_ml_string_length(s), k = 0, stop = new_start;
          for(;;){
-          if(lim <= stop) throw caml_maybe_attach_backtrace(Stdlib[8], 1);
+          if(lim <= stop) caml_raise_exn(Stdlib[8]);
           if(caml_string_get(s, stop) === opening){
            var i = stop + 1 | 0, k$0 = k + 1 | 0;
            k = k$0;
@@ -540,6 +527,7 @@ let add_substitute =
        i$4 = i$8;
       }
      }
+     return 92 === previous ? caml_call2(add_char, b, previous) : 0;
     }
     //end
     |}]
@@ -582,27 +570,24 @@ let () = print_endline (trim " ")
       s$0 = copy(caml_bytes_of_string(x)),
       len = caml_ml_bytes_length(s$0),
       i = 0;
-     for(;;){
-      if(i >= len) break;
+     while(i < len){
       if(! is_space(caml_bytes_unsafe_get(s$0, i))) break;
       var i$0 = i + 1 | 0;
       i = i$0;
      }
      var j = len - 1 | 0;
-     for(;;){
-      if(i <= j && is_space(caml_bytes_unsafe_get(s$0, j))){var j$0 = j - 1 | 0; j = j$0; continue;}
-      if(i <= j){
-       var len$0 = (j - i | 0) + 1 | 0;
-       if(0 > i || 0 > len$0 || (caml_ml_bytes_length(s$0) - len$0 | 0) < i)
-        throw caml_maybe_attach_backtrace([0, Invalid_argument, s], 1);
-       var r = caml_create_bytes(len$0);
-       caml_blit_bytes(s$0, i, r, 0, len$0);
-       var b = r;
-      }
-      else
-       b = empty;
-      return caml_string_of_bytes(copy(b));
+     while(i <= j && is_space(caml_bytes_unsafe_get(s$0, j))){var j$0 = j - 1 | 0; j = j$0;}
+     if(i <= j){
+      var len$0 = (j - i | 0) + 1 | 0;
+      if(0 > i || 0 > len$0 || (caml_ml_bytes_length(s$0) - len$0 | 0) < i)
+       caml_raise_exn_with_arg(Invalid_argument, s);
+      var r = caml_create_bytes(len$0);
+      caml_blit_bytes(s$0, i, r, 0, len$0);
+      var b = r;
      }
+     else
+      b = empty;
+     return caml_string_of_bytes(copy(b));
     }
     //end
     |}]
