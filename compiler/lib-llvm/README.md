@@ -1,5 +1,8 @@
 # The LLVM backend of llvm_of_ocaml
 
+> Experimental, mostly vibe-coded and not actively maintained: it lives on
+> the `exp-llvm` branch only (see the top-level [README](../../README.md)).
+
 `llvm_of_ocaml program.bc -o program` compiles an OCaml bytecode executable
 to native code through LLVM. The bytecode goes through the optimizations of
 js_of_ocaml (`compiler/lib`, target `C`), the passes and analyses of the C

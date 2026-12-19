@@ -1,5 +1,14 @@
 # c_of_ocaml
 
+> **Experimental branch (`exp-llvm`).** The `exp-` prefix marks an
+> experiment: this branch adds an LLVM backend (`llvm_of_ocaml`, see
+> [compiler/lib-llvm/README.md](compiler/lib-llvm/README.md)) to explore how
+> fast compiled OCaml bytecode can get. It is not actively maintained: it is
+> not merged into `master`, not released, not rebased on new versions, and
+> may stop building at any time. Unlike c_of_ocaml, its code was mostly
+> written by an AI coding agent ("vibe-coded").
+> c_of_ocaml itself is developed on `master`.
+
 c_of_ocaml compiles OCaml bytecode executables to C. Used with
 [ocaml-emcc](https://github.com/rboudrouss/ocaml-emcc), the C code is compiled
 to WebAssembly by emscripten together with the OCaml runtime and the C stubs
