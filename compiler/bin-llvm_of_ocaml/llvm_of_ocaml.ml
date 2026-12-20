@@ -231,8 +231,45 @@ let run_parallel cmds =
       | _, Unix.WEXITED 0 -> ()
       | _ -> failwith (Printf.sprintf "llvm_of_ocaml: command failed: %s" cmd))
 
+let readelf =
+  lazy
+    (if Sys.command "command -v llvm-readelf > /dev/null 2>&1" = 0
+     then "llvm-readelf"
+     else "readelf")
+
+(* The shared libraries a stub library depends on (libgmp.so.10 for
+   dllzarith.so), which its static version needs *)
+let needed_libraries so =
+  let ic =
+    Unix.open_process_in
+      (Printf.sprintf "%s -d %s 2>/dev/null" (Lazy.force readelf) (Filename.quote so))
+  in
+  let is_system l =
+    List.exists [ "libc."; "ld-linux"; "libm."; "libdl."; "libpthread." ] ~f:(fun p ->
+        String.length l >= String.length p
+        && String.equal (String.sub l ~pos:0 ~len:(String.length p)) p)
+  in
+  let rec read acc =
+    match input_line ic with
+    | exception End_of_file -> List.rev acc
+    | l -> (
+        match String.index_opt l '[', String.rindex_opt l ']' with
+        | Some i, Some j
+          when j > i
+               && List.exists
+                    (String.split_on_char ~sep:' ' l)
+                    ~f:(String.equal "(NEEDED)") ->
+            let lib = String.sub l ~pos:(i + 1) ~len:(j - i - 1) in
+            read (if is_system lib then acc else ("-l:" ^ lib) :: acc)
+        | _ -> read acc)
+  in
+  let l = read [] in
+  ignore (Unix.close_process_in ic);
+  l
+
 (* The static libraries of the C stubs of the shared libraries the
-   bytecode executable loads (dllNAME.so -> libNAME.a) *)
+   bytecode executable loads (dllNAME.so -> libNAME.a), and the shared
+   libraries they need *)
 let stub_libraries ~ocaml_lib sections =
   (* The library of OCaml (of the target), then the search path of ocamlrun *)
   let env =
@@ -280,31 +317,42 @@ let stub_libraries ~ocaml_lib sections =
   in
   let packages = subdirs 3 site in
   let dirs = dirs @ List.map dirs ~f:Filename.dirname @ packages in
+  let find f = List.find_opt dirs ~f:(fun d -> Sys.file_exists (Filename.concat d f)) in
   match section "DLLS" sections with
-  | None -> []
+  | None -> [], []
   | Some s ->
-      List.map (split_nul s) ~f:(fun dll ->
-          let base = Filename.remove_extension dll in
-          let strip p s =
-            let n = String.length p in
-            if String.length s > n && String.equal (String.sub s ~pos:0 ~len:n) p
-            then String.sub s ~pos:n ~len:(String.length s - n)
-            else s
-          in
-          let base = strip "-l" (strip "-" (strip ":" base)) in
-          let base =
-            if
-              String.length base > 3 && String.equal (String.sub base ~pos:0 ~len:3) "dll"
-            then String.sub base ~pos:3 ~len:(String.length base - 3)
-            else base
-          in
-          let lib = "lib" ^ base ^ ".a" in
-          match
-            List.find_opt dirs ~f:(fun d -> Sys.file_exists (Filename.concat d lib))
-          with
-          | Some d -> Filename.concat d lib
-          | None ->
-              failwith (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
+      let libs =
+        List.map (split_nul s) ~f:(fun dll ->
+            let base = Filename.remove_extension dll in
+            let strip p s =
+              let n = String.length p in
+              if String.length s > n && String.equal (String.sub s ~pos:0 ~len:n) p
+              then String.sub s ~pos:n ~len:(String.length s - n)
+              else s
+            in
+            let base = strip "-l" (strip "-" (strip ":" base)) in
+            let base =
+              if
+                String.length base > 3
+                && String.equal (String.sub base ~pos:0 ~len:3) "dll"
+              then String.sub base ~pos:3 ~len:(String.length base - 3)
+              else base
+            in
+            let lib = "lib" ^ base ^ ".a" in
+            let so = "dll" ^ base ^ ".so" in
+            let needed =
+              match find so with
+              | Some d -> needed_libraries (Filename.concat d so)
+              | None -> []
+            in
+            match find lib with
+            | Some d -> Filename.concat d lib, needed
+            | None ->
+                failwith (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
+      in
+      ( List.map libs ~f:fst
+      , List.fold_left (List.concat_map libs ~f:snd) ~init:[] ~f:(fun acc l ->
+            if List.mem ~eq:String.equal l acc then acc else acc @ [ l ]) )
 
 (* The configuration of the OCaml compiler in PATH (ocamlc -config) *)
 let ocaml_config () =
@@ -778,10 +826,11 @@ let () =
                      (quote (file "camll_runtime.o")));
                 file "camll_runtime.o"
           in
-          let libs = stub_libraries ~ocaml_lib sections in
+          let libs, needed = stub_libraries ~ocaml_lib sections in
           run
             (Printf.sprintf
-               "%s %s %s -o %s %s %s -Wl,--start-group %s %s %s -Wl,--end-group %s -ldl"
+               "%s %s %s -o %s %s %s -Wl,--start-group %s %s %s -Wl,--end-group %s %s \
+                -ldl"
                !cc
                target_flags
                (if portable
@@ -793,6 +842,7 @@ let () =
                (String.concat ~sep:" " (List.map libs ~f:quote))
                (String.concat ~sep:" " (List.rev !cclibs))
                (quote (Filename.concat ocaml_lib "libcamlrun.a"))
+               (String.concat ~sep:" " needed)
                c_libraries);
           if Option.is_none !keep
           then (
