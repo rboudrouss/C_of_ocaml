@@ -12,6 +12,10 @@
 - A number a function returns boxed is boxed where it is returned, not
   where a loop computes it: a loop summing floats no longer allocates
   (2.8 times faster).
+- Fix: with OCaml 5.5, the write barrier of the compiled code darkened
+  the overwritten value while the major GC was sweeping, before it marks,
+  which corrupted the heap (a `Hashtbl` of 300 000 entries crashed or lost
+  entries, depending on the size of the minor heap).
 
 ## 0.1.0 (2026-11-25)
 

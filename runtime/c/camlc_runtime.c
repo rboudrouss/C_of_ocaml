@@ -510,7 +510,10 @@ void camlc_modify_major(volatile value *fp, value val)
       *fp = val;
       return;
     }
-    caml_darken(Caml_state, old, 0);
+#if CAMLC_OCAML_5_5
+    if (caml_marking_started())
+#endif
+      caml_darken(Caml_state, old, 0);
   }
   if (Is_block(val) && Is_young(val))
     Ref_table_add(&Caml_state->minor_tables->major_ref, fp);
