@@ -549,6 +549,11 @@ let helpers ~out ~mode ~dt b =
         \    camlc_sp = fp + %d;\n\
         \    return r;\n\
         \  }\n\
+        \  if (CAMLC_UNLIKELY(Arity_closinfo(Closinfo_val(fp[0])) == 0)) {\n\
+        \    r = camlc_apply_bytecode(fp[0], %d - i, fp + 1 + i);\n\
+        \    camlc_sp = fp + %d;\n\
+        \    return r;\n\
+        \  }\n\
         \  camlc_sp = fp + %d;\n\
         \  switch (%d - i) {\n\
          %s  default: __builtin_trap();\n\
@@ -588,6 +593,8 @@ let helpers ~out ~mode ~dt b =
         n
         (n + 1)
         n
+        n
+        (n + 1)
         n
         (n + 1)
         (n + 1)

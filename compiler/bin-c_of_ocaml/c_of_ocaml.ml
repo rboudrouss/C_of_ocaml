@@ -259,6 +259,7 @@ let compile
            (Symtable.init_toplevel) are linked in as data, if the program
            reads them *)
         if uses_primitive one.code "caml_dynlink_get_bytecode_sections"
+           || uses_primitive one.code "caml_get_section_table"
         then parse ~link_info:true
         else one
     | `Cmo unit -> Parse_bytecode.from_cmo ~debug:debug_info unit ic

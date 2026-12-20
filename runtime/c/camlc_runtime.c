@@ -959,7 +959,7 @@ int camlc_apply_prefix(value *fp, int n)
   while (1) {
     int arity = Arity_closinfo(Closinfo_val(fp[0]));
     value r;
-    if (arity >= n - i) return i;
+    if (arity >= n - i || arity == 0) return i;
     r = Camlc_resolve(camlc_call_exact(fp[0], arity, fp + 1 + i));
     if (Is_exception_result(r)) {
       fp[0] = Extract_exception(r);
@@ -979,6 +979,10 @@ static value camlc_apply_frame(value *fp, int n)
     int remaining = n - i;
     if (arity == remaining) {
       r = camlc_call_exact(fp[0], arity, fp + 1 + i);
+      break;
+    }
+    if (arity == 0) {
+      r = camlc_apply_bytecode(fp[0], remaining, fp + 1 + i);
       break;
     }
     if (arity > remaining) {
@@ -1096,7 +1100,7 @@ static value camlc_cps_call(value f, int n, value *args)
   }
   /* A function with a CPS version, applied to as many arguments as its
      arity (the handlers of effects): called directly */
-  if (Field(f, 2) != CAMLC_NO_CPS && Arity_closinfo(Closinfo_val(f)) == n)
+  if (Arity_closinfo(Closinfo_val(f)) == n && Field(f, 2) != CAMLC_NO_CPS)
     return camlc_call_exact_cps(f, n, args);
   return camlc_applyv_cps(f, n, args);
 }
@@ -1155,6 +1159,11 @@ value camlc_applyv_cps(value f, int n, value *args)
   while (1) {
     int arity = Arity_closinfo(Closinfo_val(fp[0]));
     int remaining = n - i;
+    if (arity == 0) {
+      r = camlc_apply_bytecode(fp[0], remaining, fp + 1 + i);
+      if (!Is_exception_result(r)) r = camlc_continue(fp[1 + n], r);
+      break;
+    }
     if (Field(fp[0], 2) != CAMLC_NO_CPS) {
       /* A function with a CPS version */
       if (arity == remaining) {
@@ -3235,6 +3244,10 @@ static struct camlc_unit *camlc_lookup_unit(const char *name)
   return NULL;
 }
 
+#ifdef CAMLC_INTERPRETER
+static void camlc_set_unit_slot(const char *name, value v);
+#endif
+
 value camlc_register_unit(const char *name, value v)
 {
   struct camlc_unit *u;
@@ -3251,6 +3264,9 @@ value camlc_register_unit(const char *name, value v)
     camlc_units[h] = u;
   }
   caml_modify_generational_global_root(&u->block, v);
+#ifdef CAMLC_INTERPRETER
+  camlc_set_unit_slot(name, v);
+#endif
   pthread_mutex_unlock(&camlc_units_lock);
   return Val_unit;
 }
@@ -3376,8 +3392,18 @@ value camlc_load_plugin(const struct camlc_plugin *p)
 }
 
 /****************************************************************/
-/* Bytecode and shared libraries (replaces meta.c and dynlink.c): the
-   global data are supported, not the loading of code */
+/* Bytecode and shared libraries (replaces meta.c and dynlink.c)
+
+   Without CAMLC_INTERPRETER, the global data are supported, not the
+   loading of code. With it, the host links the interpreter of libcamlrun
+   and Dynlink loads bytecode, as in ocamlrun. The host then defines the
+   table of the primitives the bytecode can call, [caml_builtin_cprim] and
+   [caml_names_of_builtin_cprim], as the prims.c of ocamlc -custom does,
+   and an interpreter which applies the closures of compiled code (of
+   non-zero arity) with [caml_compiled_apply_hook]. The program must be
+   compiled with --dynlink, so that its units are whole. Their slots in the
+   global data are those of the bytecode executable, which the loaded code
+   refers to. */
 
 static void camlc_unsupported(const char *what)
 {
@@ -3414,21 +3440,6 @@ CAMLprim value caml_realloc_global(value size)
   return Val_unit;
 }
 
-CAMLprim value caml_reify_bytecode(value ls_prog, value debuginfo,
-                                   value digest_opt)
-{
-  (void)ls_prog; (void)debuginfo; (void)digest_opt;
-  camlc_unsupported("Meta.reify_bytecode");
-  return Val_unit;
-}
-
-CAMLprim value caml_static_release_bytecode(value bc)
-{
-  (void)bc;
-  camlc_unsupported("Meta.static_release_bytecode");
-  return Val_unit;
-}
-
 CAMLprim value caml_get_current_environment(value unit)
 {
   (void)unit;
@@ -3444,16 +3455,9 @@ CAMLprim value caml_invoke_traced_function(value codeptr, value env,
   return Val_unit;
 }
 
-#if OCAML_VERSION_MAJOR < 5
+#if !CAMLC_OCAML_AT_LEAST(5, 2)
 char *caml_section_table = NULL;
 asize_t caml_section_table_size;
-
-CAMLprim value caml_get_section_table(value unit)
-{
-  (void)unit;
-  camlc_unsupported("Meta.get_section_table");
-  return Val_unit;
-}
 #endif
 
 struct ext_table caml_prim_table;
@@ -3503,6 +3507,364 @@ void caml_build_primitive_table_builtin(void) {}
 
 void caml_free_shared_libs(void) {}
 
+/* The information on the linking of the program (its sections, see
+   Parse_bytecode.emit_link_info), if it may read its sections */
+static value camlc_link_info = Val_unit;
+
+static value camlc_cons(value hd, value tl)
+{
+  CAMLparam2(hd, tl);
+  value c = caml_alloc_small(2, 0);
+  Field(c, 0) = hd;
+  Field(c, 1) = tl;
+  CAMLreturn(c);
+}
+
+#ifdef CAMLC_INTERPRETER
+
+#include <dlfcn.h>
+#include <caml/interp.h>
+#include <caml/instruct.h>
+#include <caml/fix_code.h>
+#include <caml/bigarray.h>
+#if OCAML_VERSION_MAJOR >= 5
+#include <caml/fiber.h>
+#endif
+
+extern value (*caml_compiled_apply_hook)(value, int, value *);
+
+/* The slots of the units of the program in the global data */
+struct camlc_slot {
+  char *name;
+  int slot;
+  struct camlc_slot *next;
+};
+
+static struct camlc_slot *camlc_slots[CAMLC_UNIT_BUCKETS];
+
+static void camlc_set_unit_slot(const char *name, value v)
+{
+  for (struct camlc_slot *s = camlc_slots[camlc_unit_hash(name)]; s != NULL;
+       s = s->next)
+    if (strcmp(s->name, name) == 0) {
+      if ((mlsize_t)s->slot < Wosize_val(caml_global_data))
+        caml_modify(&Field(caml_global_data, s->slot), v);
+      return;
+    }
+}
+
+static void camlc_record_slots(value symbols)
+{
+  for (mlsize_t i = 0; i < Wosize_val(symbols); i++) {
+    value gn = Field(Field(symbols, i), 0);
+    if (Tag_val(gn) == 0) {
+      const char *name = String_val(Field(gn, 0));
+      unsigned int h = camlc_unit_hash(name);
+      struct camlc_slot *s = malloc(sizeof(struct camlc_slot));
+      if (s == NULL) caml_fatal_error("c_of_ocaml: out of memory");
+      s->name = caml_stat_strdup(name);
+      s->slot = Long_val(Field(Field(symbols, i), 1));
+      s->next = camlc_slots[h];
+      camlc_slots[h] = s;
+    }
+  }
+}
+
+static int camlc_interpreter_ready = 0;
+
+/* The table of the threaded code, the primitives */
+static void camlc_init_interpreter(void)
+{
+  if (camlc_interpreter_ready) return;
+  camlc_interpreter_ready = 1;
+  caml_interprete(NULL, 0);
+  caml_compiled_apply_hook = caml_callbackN_exn;
+  caml_ext_table_init(&caml_prim_table, 0x180);
+  caml_ext_table_init(&caml_prim_name_table, 0x180);
+  for (int i = 0; caml_builtin_cprim[i] != 0; i++) {
+    caml_ext_table_add(&caml_prim_table, (void *)caml_builtin_cprim[i]);
+    caml_ext_table_add(&caml_prim_name_table,
+                       caml_stat_strdup(caml_names_of_builtin_cprim[i]));
+  }
+}
+
+#if OCAML_VERSION_MAJOR >= 5
+/* An effect performed in the callback does not cross the compiled code
+   (as in callback.c) */
+static value camlc_clear_stack_parent(caml_domain_state *domain_state)
+{
+  struct stack_info *parent_stack = Stack_parent(domain_state->current_stack);
+#if CAMLC_OCAML_AT_LEAST(5, 1)
+  value cont;
+  if (parent_stack == NULL) return Val_unit;
+  cont = caml_alloc_2(Cont_tag, Val_ptr(parent_stack), Val_long(0));
+#else
+  value cont = caml_alloc_1(Cont_tag, Val_ptr(parent_stack));
+#endif
+  Stack_parent(domain_state->current_stack) = NULL;
+  return cont;
+}
+
+static void camlc_restore_stack_parent(caml_domain_state *domain_state,
+                                       value cont)
+{
+  if (Is_block(cont))
+    Stack_parent(domain_state->current_stack) = Ptr_val(Field(cont, 0));
+}
+#endif
+
+#if CAMLC_OCAML_AT_LEAST(5, 2)
+static opcode_t camlc_callback_code[] = { STOP };
+static int camlc_callback_code_ready = 0;
+
+value camlc_apply_bytecode(value f, int n, value *args)
+{
+  CAMLparam1(f);
+  CAMLlocal1(cont);
+  value res;
+  caml_domain_state *domain_state = Caml_state;
+  intnat req = n + 3 + Stack_threshold_words;
+  if (!camlc_callback_code_ready) {
+    caml_register_code_fragment(
+        (char *)camlc_callback_code,
+        (char *)camlc_callback_code + sizeof(camlc_callback_code),
+        DIGEST_IGNORE, NULL);
+#ifdef THREADED_CODE
+    caml_thread_code(camlc_callback_code, sizeof(camlc_callback_code));
+#endif
+    camlc_callback_code_ready = 1;
+  }
+  if (domain_state->current_stack->sp - req <
+          Stack_base(domain_state->current_stack) &&
+      !caml_try_realloc_stack(req)) {
+    CAMLdrop;
+    return camlc_stack_overflow();
+  }
+  domain_state->current_stack->sp -= n + 3;
+  for (int i = 0; i < n; i++) domain_state->current_stack->sp[i] = args[i];
+  domain_state->current_stack->sp[n] = (value)camlc_callback_code;
+  domain_state->current_stack->sp[n + 1] = Val_unit;
+  domain_state->current_stack->sp[n + 2] = Val_long(0);
+  cont = camlc_clear_stack_parent(domain_state);
+  caml_update_young_limit_after_c_call(domain_state);
+  res = caml_bytecode_interpreter(Code_val(f), 0, f, n - 1);
+  if (Is_exception_result(res)) domain_state->current_stack->sp += n + 3;
+  camlc_restore_stack_parent(domain_state, cont);
+  CAMLdrop;
+  return res;
+}
+#else
+static _Thread_local opcode_t camlc_callback_code[] = { ACC,  0, APPLY, 0,
+                                                       POP, 1, STOP };
+static _Thread_local int camlc_callback_code_ready = 0;
+
+value camlc_apply_bytecode(value f, int n, value *args)
+{
+  value res, *sp;
+#if OCAML_VERSION_MAJOR >= 5
+  CAMLparam1(f);
+  CAMLlocal1(cont);
+  caml_domain_state *domain_state = Caml_state;
+#endif
+  if (n + 4 > 256) caml_fatal_error("c_of_ocaml: too many arguments");
+  if (!camlc_callback_code_ready) {
+    caml_register_code_fragment(
+        (char *)camlc_callback_code,
+        (char *)camlc_callback_code + sizeof(camlc_callback_code),
+        DIGEST_IGNORE, NULL);
+#ifdef THREADED_CODE
+    caml_thread_code(camlc_callback_code, sizeof(camlc_callback_code));
+#endif
+    camlc_callback_code_ready = 1;
+  }
+#if OCAML_VERSION_MAJOR >= 5
+  sp = domain_state->current_stack->sp -= n + 4;
+#else
+  sp = Caml_state->extern_sp -= n + 4;
+#endif
+  for (int i = 0; i < n; i++) sp[i] = args[i];
+  sp[n] = (value)(camlc_callback_code + 4);
+  sp[n + 1] = Val_unit;
+  sp[n + 2] = Val_long(0);
+  sp[n + 3] = f;
+  camlc_callback_code[1] = n + 3;
+  camlc_callback_code[3] = n;
+#if OCAML_VERSION_MAJOR >= 5
+  cont = camlc_clear_stack_parent(domain_state);
+  res = caml_interprete(camlc_callback_code, sizeof(camlc_callback_code));
+  if (Is_exception_result(res)) domain_state->current_stack->sp += n + 4;
+  camlc_restore_stack_parent(domain_state, cont);
+  CAMLdrop;
+#else
+  res = caml_interprete(camlc_callback_code, sizeof(camlc_callback_code));
+  if (Is_exception_result(res)) Caml_state->extern_sp += n + 4;
+#endif
+  return res;
+}
+#endif
+
+struct bytecode {
+  code_t prog;
+  asize_t len;
+};
+#define Bytecode_val(p) ((struct bytecode *)Data_abstract_val(p))
+
+CAMLprim value caml_reify_bytecode(value ls_prog, value debuginfo,
+                                   value digest_opt)
+{
+  CAMLparam3(ls_prog, debuginfo, digest_opt);
+  CAMLlocal3(clos, bytecode, retval);
+  code_t prog;
+  asize_t len;
+  enum digest_status digest_kind = DIGEST_LATER;
+  unsigned char *digest = NULL;
+  camlc_init_interpreter();
+#if CAMLC_OCAML_AT_LEAST(5, 2)
+  len = caml_ba_byte_size(Caml_ba_array_val(ls_prog));
+  prog = caml_stat_alloc(len + sizeof(opcode_t) * 2);
+  memcpy(prog, Caml_ba_data_val(ls_prog), len);
+  prog[len / sizeof(opcode_t)] = RETURN;
+  len += sizeof(opcode_t);
+  prog[len / sizeof(opcode_t)] = 1;
+  len += sizeof(opcode_t);
+#else
+  len = 0;
+  for (mlsize_t i = 0; i < Wosize_val(ls_prog); i++)
+    len += caml_string_length(Field(ls_prog, i));
+  prog = caml_stat_alloc(len);
+  {
+    asize_t off = 0;
+    for (mlsize_t i = 0; i < Wosize_val(ls_prog); i++) {
+      asize_t l = caml_string_length(Field(ls_prog, i));
+      memcpy((char *)prog + off, Bytes_val(Field(ls_prog, i)), l);
+      off += l;
+    }
+  }
+#endif
+  caml_add_debug_info(prog, Val_long(len), debuginfo);
+  if (Is_block(digest_opt)) {
+    digest_kind = DIGEST_PROVIDED;
+    digest = (unsigned char *)String_val(Field(digest_opt, 0));
+  }
+  caml_register_code_fragment((char *)prog, (char *)prog + len, digest_kind,
+                              digest);
+#ifdef THREADED_CODE
+  caml_thread_code(prog, len);
+#endif
+  clos = caml_alloc_small(2, Closure_tag);
+  Code_val(clos) = prog;
+  Closinfo_val(clos) = Make_closinfo(0, 2);
+  bytecode = caml_alloc_small(2, Abstract_tag);
+  Bytecode_val(bytecode)->prog = prog;
+  Bytecode_val(bytecode)->len = len;
+  retval = caml_alloc_small(2, 0);
+  Field(retval, 0) = bytecode;
+  Field(retval, 1) = clos;
+  CAMLreturn(retval);
+}
+
+CAMLprim value caml_static_release_bytecode(value bc)
+{
+  code_t prog = Bytecode_val(bc)->prog;
+  struct code_fragment *cf = caml_find_code_fragment_by_pc((char *)prog);
+  caml_remove_debug_info(prog);
+  if (cf != NULL) caml_remove_code_fragment(cf);
+  caml_stat_free(prog);
+  return Val_unit;
+}
+
+#define Handle_val(v) (*((void **)(v)))
+
+static value camlc_handle(void *h)
+{
+  value r = caml_alloc_small(1, Abstract_tag);
+  Handle_val(r) = h;
+  return r;
+}
+
+#if OCAML_VERSION_MAJOR >= 5
+CAMLprim value caml_dynlink_open_lib(value filename)
+{
+#else
+CAMLprim value caml_dynlink_open_lib(value mode, value filename)
+{
+  (void)mode;
+#endif
+  void *h = dlopen(String_val(filename), RTLD_NOW | RTLD_GLOBAL);
+  if (h == NULL) {
+    const char *e = dlerror();
+    caml_failwith(e != NULL ? e : "dlopen");
+  }
+  return camlc_handle(h);
+}
+
+CAMLprim value caml_dynlink_close_lib(value handle)
+{
+  dlclose(Handle_val(handle));
+  return Val_unit;
+}
+
+CAMLprim value caml_dynlink_lookup_symbol(value handle, value symbolname)
+{
+  void *s = dlsym(Handle_val(handle), String_val(symbolname));
+  if (s == NULL) return Val_unit;
+  return camlc_handle(s);
+}
+
+CAMLprim value caml_dynlink_add_primitive(value handle)
+{
+  return Val_int(caml_ext_table_add(&caml_prim_table, Handle_val(handle)));
+}
+
+/* The program itself, whose exports the primitives may be */
+CAMLprim value caml_dynlink_get_current_libs(value unit)
+{
+  CAMLparam1(unit);
+  CAMLlocal2(h, res);
+  camlc_init_interpreter();
+  h = camlc_handle(dlopen(NULL, RTLD_NOW));
+  res = caml_alloc_tuple(1);
+  Store_field(res, 0, h);
+  CAMLreturn(res);
+}
+
+/* The primitives of the bytecode, in the order of their numbers */
+static value camlc_section_prims(void)
+{
+  CAMLparam0();
+  CAMLlocal2(l, s);
+  camlc_init_interpreter();
+  l = Val_emptylist;
+  for (int i = caml_prim_name_table.size - 1; i >= 0; i--) {
+    s = caml_copy_string(caml_prim_name_table.contents[i]);
+    l = camlc_cons(s, l);
+  }
+  CAMLreturn(l);
+}
+
+#else
+
+value camlc_apply_bytecode(value f, int n, value *args)
+{
+  (void)f; (void)n; (void)args;
+  caml_fatal_error("c_of_ocaml: a closure of bytecode, without interpreter");
+}
+
+CAMLprim value caml_reify_bytecode(value ls_prog, value debuginfo,
+                                   value digest_opt)
+{
+  (void)ls_prog; (void)debuginfo; (void)digest_opt;
+  camlc_unsupported("Meta.reify_bytecode");
+  return Val_unit;
+}
+
+CAMLprim value caml_static_release_bytecode(value bc)
+{
+  (void)bc;
+  camlc_unsupported("Meta.static_release_bytecode");
+  return Val_unit;
+}
+
 #if OCAML_VERSION_MAJOR >= 5
 CAMLprim value caml_dynlink_open_lib(value filename)
 {
@@ -3543,25 +3905,84 @@ CAMLprim value caml_dynlink_get_current_libs(value unit)
   return Atom(0);
 }
 
-/* The information on the linking of the program (its sections, see
-   Parse_bytecode.emit_link_info), if it may read its sections */
-static value camlc_link_info = Val_unit;
+static value camlc_section_prims(void)
+{
+  return Field(Field(camlc_link_info, 0), 2);
+}
+
+#endif
 
 CAMLprim value caml_set_link_info(value info)
 {
   if (camlc_link_info == Val_unit)
     caml_register_generational_global_root(&camlc_link_info);
   caml_modify_generational_global_root(&camlc_link_info, info);
+#ifdef CAMLC_INTERPRETER
+  camlc_record_slots(Field(info, 1));
+#endif
   return Val_unit;
 }
 
-#if OCAML_VERSION_MAJOR >= 5
+#if CAMLC_OCAML_AT_LEAST(5, 2)
 CAMLprim value caml_dynlink_get_bytecode_sections(value unit)
 {
-  (void)unit;
+  CAMLparam1(unit);
+  CAMLlocal2(prims, res);
   if (camlc_link_info == Val_unit)
     camlc_unsupported("Dynlink.get_bytecode_sections");
-  return Field(camlc_link_info, 0);
+  prims = camlc_section_prims();
+  res = caml_alloc_tuple(4);
+  Store_field(res, 0, Field(Field(camlc_link_info, 0), 0));
+  Store_field(res, 1, Field(Field(camlc_link_info, 0), 1));
+  Store_field(res, 2, prims);
+  Store_field(res, 3, Field(Field(camlc_link_info, 0), 3));
+  CAMLreturn(res);
+}
+#else
+/* The names of the list [l] of strings, each followed by a null character */
+static value camlc_nul_separated(value l)
+{
+  CAMLparam1(l);
+  CAMLlocal1(s);
+  mlsize_t len = 0;
+  char *p;
+  for (value c = l; c != Val_emptylist; c = Field(c, 1))
+    len += caml_string_length(Field(c, 0)) + 1;
+  s = caml_alloc_string(len);
+  p = (char *)Bytes_val(s);
+  for (value c = l; c != Val_emptylist; c = Field(c, 1)) {
+    mlsize_t n = caml_string_length(Field(c, 0));
+    memcpy(p, String_val(Field(c, 0)), n);
+    p[n] = 0;
+    p += n + 1;
+  }
+  CAMLreturn(s);
+}
+
+static value camlc_section(const char *name, value v, value rest)
+{
+  CAMLparam2(v, rest);
+  CAMLlocal2(n, pair);
+  n = caml_copy_string(name);
+  pair = caml_alloc_tuple(2);
+  Store_field(pair, 0, n);
+  Store_field(pair, 1, v);
+  CAMLreturn(camlc_cons(pair, rest));
+}
+
+CAMLprim value caml_get_section_table(value unit)
+{
+  CAMLparam1(unit);
+  CAMLlocal2(s, res);
+  if (camlc_link_info == Val_unit) camlc_unsupported("Meta.get_section_table");
+  res = Val_emptylist;
+  s = camlc_nul_separated(Field(Field(camlc_link_info, 0), 3));
+  res = camlc_section("DLPT", s, res);
+  s = camlc_nul_separated(camlc_section_prims());
+  res = camlc_section("PRIM", s, res);
+  res = camlc_section("CRCS", Field(Field(camlc_link_info, 0), 1), res);
+  res = camlc_section("SYMB", Field(Field(camlc_link_info, 0), 0), res);
+  CAMLreturn(res);
 }
 #endif
 

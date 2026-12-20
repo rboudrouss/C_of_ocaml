@@ -240,6 +240,25 @@ fails, then initializes the units of the plugin and lets their exceptions
 through. The API (`camlc_load_plugin`, `camlc_find_unit`) is documented in
 `runtime/c/camlc.h`. Functions of a plugin take at most 64 arguments.
 
+### Bytecode
+
+A `--dynlink` program can also load bytecode (`.cmo`, `.cma`) with OCaml's
+`Dynlink`, run by the interpreter of libcamlrun as in `ocamlrun`. The bytecode
+calls the compiled code and is called by it. The host:
+
+- compiles `camlc_runtime.c` with `-DCAMLC_INTERPRETER` and links the
+  interpreter of libcamlrun,
+- defines `caml_builtin_cprim` and `caml_names_of_builtin_cprim`, the
+  primitives the bytecode can call, as the `prims.c` of `ocamlc -custom` does,
+- has an interpreter that applies the closures of the compiled code (those of
+  non-zero arity) with `caml_compiled_apply_hook`, which ocaml-emcc patches
+  into `interp.c`.
+
+The compiled code applies the closures of the bytecode (of arity 0) with
+`camlc_apply_bytecode`. The units of the program keep their slots of the
+global data, which the bytecode refers to. Each call from one to the other
+nests a call on the stack of the wasm engine.
+
 ## Wasm output (experimental)
 
 > This backend was mostly written by an AI coding agent ("vibe-coded"). It is
@@ -266,8 +285,8 @@ See [compiler/lib-lwasm/README.md](compiler/lib-lwasm/README.md).
 
 ## Limitations
 
-- Bytecode loading and `Dynlink` of shared libraries are not supported. Only
-  plugins compiled ahead of time can be loaded (see [Plugins](#plugins)).
+- Without the interpreter in the host (see [Bytecode](#bytecode)), bytecode
+  cannot be loaded, only plugins compiled ahead of time.
 - Whole programs only, apart from plugins. There is no separate compilation.
 - Without JSPI or `--cps-stack`, recursion depth is limited by the stack of
   the wasm engine (about 1 MB in V8), some tens of thousands of non-tail

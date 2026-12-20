@@ -228,8 +228,13 @@ value camlc_applyv(value f, int n, value *args);
    the number of the arguments left. Returns the number of the arguments
    applied, [fp[0]] then holding the function to apply to the others, or -1
    if an application raised, [fp[0]] then holding the exception. The caller
-   makes the last application, in tail position, as OCaml does */
+   makes the last application, in tail position, as OCaml does, or applies
+   a closure of bytecode to all the arguments left */
 int camlc_apply_prefix(value *fp, int n);
+/* Applies the closure [f] of bytecode (of arity 0 in its closure info) to
+   the [n] arguments [args], in the interpreter (see "Bytecode" in
+   camlc_runtime.c). Returns the result or an exception result */
+value camlc_apply_bytecode(value f, int n, value *args);
 
 /* Defined by the generated code: call [f] of arity [n] with [args] */
 value camlc_call_exact(value f, int n, value *args);
