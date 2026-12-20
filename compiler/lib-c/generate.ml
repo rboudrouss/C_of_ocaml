@@ -85,16 +85,27 @@ let units (p : program) =
   in
   names defined, names imported
 
-let f
+type prepared =
+  { out : output
+  ; facts : facts
+  ; global_flow_info : Global_flow.info
+  ; closures : Closure_conversion.closure Var.Map.t
+  ; globals : string Var.Hashtbl.t
+  ; global_list : Var.t list
+  ; constants : constant Var.Hashtbl.t
+  ; functions : (Var.t * Var.t list * cont * (Var.t * location) list * bool) list
+  ; functions_max_arity : int
+  ; data_refs : Var.Set.t
+  }
+
+let prepare
     (p : program)
-    ?(mode : mode = `Program)
-    ?(interfaces = [])
+    ~(mode : mode)
     ~global_flow_data
     ~deadcode_sentinel
     ~debug_info
     ~in_cps
     ~trampolined_calls
-    ?(toplevel_chunk_size = 2000)
     ?part_size
     closures =
   let global_flow_state, global_flow_info = global_flow_data in
@@ -299,7 +310,8 @@ let f
     out.types <- typing ~unboxed_returns;
     set_reprs ();
     analyze_functions out facts global_flow_info closures p.blocks functions);
-  List.iter functions ~f:(fun (f, params, cont) ->
+  let functions =
+    List.map functions ~f:(fun (f, params, cont) ->
       let info = Var.Map.find f closures in
       let startenv, positions = closure_layout info.Closure_conversion.functions in
       let k =
@@ -322,6 +334,55 @@ let f
                  | Some x -> [ g, l; x, l ]
                  | None -> [ g, l ]))
       in
+      f, params, cont, env, List.is_empty info.free_variables)
+  in
+  { out
+  ; facts
+  ; global_flow_info
+  ; closures
+  ; globals
+  ; global_list
+  ; constants
+  ; functions
+  ; functions_max_arity
+  ; data_refs
+  }
+
+let f
+    (p : program)
+    ?(mode : mode = `Program)
+    ?(interfaces = [])
+    ~global_flow_data
+    ~deadcode_sentinel
+    ~debug_info
+    ~in_cps
+    ~trampolined_calls
+    ?(toplevel_chunk_size = 2000)
+    ?part_size
+    closures =
+  let { out
+      ; facts
+      ; global_flow_info
+      ; closures
+      ; globals
+      ; global_list
+      ; constants = _
+      ; functions
+      ; functions_max_arity
+      ; data_refs
+      } =
+    prepare
+      p
+      ~mode
+      ~global_flow_data
+      ~deadcode_sentinel
+      ~debug_info
+      ~in_cps
+      ~trampolined_calls
+      ?part_size
+      closures
+  in
+  List.iter functions ~f:(fun (f, params, cont, env, static_env) ->
       translate_function
         out
         facts
@@ -337,7 +398,7 @@ let f
         ~params
         ~param_reprs:(Var.Hashtbl.find out.fun_reprs f)
         ~env
-        ~static_env:(List.is_empty info.free_variables)
+        ~static_env
         ~source_name:(Var.get_name f)
         ~raises:(Var.Set.mem f out.raising)
         cont);
@@ -677,7 +738,7 @@ let f
           + List.fold_left definitions ~init:0 ~f:(fun n d -> n + d.def_size))
       in
       preamble b;
-      prototypes b (List.map functions ~f:(fun (f, _, _) -> f));
+      prototypes b (List.map functions ~f:(fun (f, _, _, _, _) -> f));
       tables b;
       String.Hashtbl.fold (fun name _ acc -> name :: acc) out.locations []
       |> String.Hashtbl.fold (fun name () acc -> name :: acc) out.segment_thunks
