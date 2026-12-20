@@ -640,7 +640,7 @@ let () =
   let target = ref None in
   let sysroot = ref None in
   let target_lib = ref None in
-  let trivial_size_set = ref false in
+  let params_set = ref [] in
   let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
   let spec =
     [ ( "-o"
@@ -695,7 +695,7 @@ let () =
             match String.index_opt s '=' with
             | Some i ->
                 let name = String.sub s ~pos:0 ~len:i in
-                if String.equal name "trivial-function-size" then trivial_size_set := true;
+                params_set := name :: !params_set;
                 Config.Param.set
                   name
                   (String.sub s ~pos:(i + 1) ~len:(String.length s - i - 1))
@@ -718,7 +718,12 @@ let () =
       Config.Flag.enable "native-backtraces";
       (* Small functions are inlined at their calls: LLVM would inline them
          anyway, after the optimizations of the intermediate code *)
-      if not !trivial_size_set then Config.Param.set "trivial-function-size" "8";
+      let default name v =
+        if not (List.mem ~eq:String.equal name !params_set) then Config.Param.set name v
+      in
+      default "trivial-function-size" "8";
+      (* sequence_cps needs 4 rounds to inline its closures *)
+      default "o1-rounds" "4";
       register_primitives ();
       let triple =
         match !target with
