@@ -137,16 +137,40 @@ let apply_functions mc n =
     @ List.init ~len:n ~f:a
     @ [ Return_call (Printf.sprintf "camlc_apply%d_slow" n) ])
 
-let data_relocs m =
+let missing_primitives data =
+  let m = data.Lw_data.m in
   let env = { m; locals = { next = 0; types = [] } } in
-  ignore env;
+  List.concat_map (List.rev m.primitives) ~f:(fun (name, arity) ->
+      let fallback = "camlc_missing$" ^ name in
+      let got = got_func m name in
+      add_func
+        m
+        { f_name = fallback
+        ; f_type = primitive_type arity
+        ; f_locals = []
+        ; f_body =
+            Lw_data.address (Lw_data.c_string data (name ^ " not implemented"))
+            @ call env "caml_failwith" [ I32 ] []
+            @ [ Unreachable ]
+        };
+      [ Global_get got; i32 1; i32_add; i32 1; i32_le_u ]
+      @ [ If
+            ( None
+            , [ Global_get table_base; i32 (elem m fallback); i32_add; Global_set got ]
+            , [] )
+        ])
+
+let data_relocs data =
+  let m = data.Lw_data.m in
+  let missing = missing_primitives data in
   add_func
     m
     { f_name = "__wasm_apply_data_relocs"
     ; f_type = { params = []; results = [] }
     ; f_locals = []
     ; f_body =
-        List.concat_map (List.rev m.relocs) ~f:(fun (off, reloc, addend) ->
+        missing
+        @ List.concat_map (List.rev m.relocs) ~f:(fun (off, reloc, addend) ->
             [ Global_get memory_base ]
             @ (match reloc with
               | Reloc_data o -> [ Global_get memory_base; i32 o; i32_add ]
@@ -159,6 +183,7 @@ let data_relocs m =
 
 let f
     (p : program)
+    ?(program = false)
     ?(interfaces = [])
     ~global_flow_data
     ~deadcode_sentinel
@@ -240,7 +265,8 @@ let f
         ~source_name:(Var.get_name f)
         ~raises:(Var.Set.mem f out.raising)
         cont);
-  let toplevel_name = "camlc_plugin_program" in
+  let entry_name = "camlc_plugin_program" in
+  let toplevel_name = if program then "camlc_program_toplevel" else entry_name in
   let translate_toplevel ~name blocks pc =
     translate_function
       mc
@@ -286,6 +312,23 @@ let f
                   [ Call name; Local_tee 0 ]
                   @ is_exception_result [ Local_get 0 ]
                   @ [ If (None, [ Local_get 0; Return ], []) ]))));
+  if program
+  then
+    value_func
+      m
+      entry_name
+      ~params:0
+      ~locals:1
+      ([ Call toplevel_name; Local_set 0 ]
+      @ is_exception_result [ Local_get 0 ]
+      @ [ If
+            ( None
+            , extract_exception [ Local_get 0 ]
+              @ call (module_env mc) "caml_fatal_uncaught_exception" [ I32 ] []
+              @ [ Unreachable ]
+            , [] )
+        ; Local_get 0
+        ]);
   IntSet.iter (fun n -> apply_functions mc n) out.apply_arities;
   let open Lw_data in
   let globals_table =
@@ -307,7 +350,7 @@ let f
       ; W_addr interfaces
       ; W_int 0l
       ; W_int (Int32.of_int functions_max_arity)
-      ; W_fun toplevel_name
+      ; W_fun entry_name
       ]
   in
   let env = module_env mc in
@@ -331,5 +374,5 @@ let f
     ; f_body = []
     };
   export m "__wasm_call_ctors" (`Func "__wasm_call_ctors");
-  data_relocs m;
+  data_relocs data;
   encode m
