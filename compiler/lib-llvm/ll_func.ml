@@ -16,7 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
 (* The translation of the functions: instructions, closures, applications,
    control flow *)
 
@@ -47,7 +46,11 @@ let closure_layout functions =
 
 let closinfo ~arity ~delta =
   Int64.(
-    add (add (shift_left (of_int arity) ((8 * word_size ()) - 8)) (shift_left (of_int delta) 1)) 1L)
+    add
+      (add
+         (shift_left (of_int arity) ((8 * word_size ()) - 8))
+         (shift_left (of_int delta) 1))
+      1L)
 
 (* The fields of a closure before its environment *)
 let closure_prefix p functions =
@@ -60,7 +63,8 @@ let closure_prefix p functions =
          if pos = 0
          then code
          else
-           Ll_data.Word Int64.(logor (shift_left (of_int pos) 10) (of_int Obj.infix_tag)) :: code))
+           Ll_data.Word Int64.(logor (shift_left (of_int pos) 10) (of_int Obj.infix_tag))
+           :: code))
 
 (* A closed closure: static data *)
 let static_closure p functions =
@@ -70,7 +74,8 @@ let static_closure p functions =
   List.map2 functions positions ~f:(fun (g, _) pos ->
       ( g
       , Printf.sprintf
-          "addrspacecast (ptr getelementptr inbounds (i8, ptr @%s, iW %d) to ptr addrspace(1))"
+          "addrspacecast (ptr getelementptr inbounds (i8, ptr @%s, iW %d) to ptr \
+           addrspace(1))"
           name
           (word_size () * (pos + 1)) ))
 
@@ -91,8 +96,14 @@ let translate_closure ctx f =
         let v = alloc ctx ~wosize ~tag:Obj.closure_tag in
         List.iteri prefix ~f:(fun i fld ->
             match fld with
-            | Ll_data.Pointer s -> emitf ctx.b "store ptr %s, ptr addrspace(1) %s" s (field_addr ctx.b v i)
-            | Word w -> emitf ctx.b "store iW %s, ptr addrspace(1) %s" (word_literal w) (field_addr ctx.b v i)
+            | Ll_data.Pointer s ->
+                emitf ctx.b "store ptr %s, ptr addrspace(1) %s" s (field_addr ctx.b v i)
+            | Word w ->
+                emitf
+                  ctx.b
+                  "store iW %s, ptr addrspace(1) %s"
+                  (word_literal w)
+                  (field_addr ctx.b v i)
             | Double _ | Int64 _ -> assert false);
         List.iteri fvs ~f:(fun i x -> init_field ctx ~wosize v (startenv + i) x);
         List.iter2 functions positions ~f:(fun (g, _) pos ->
@@ -108,8 +119,8 @@ let callee ctx x ~f ~exact =
   if exact
   then
     match Global_flow.get_unique_closure ctx.p.global_flow_info ~call:x f with
-    | Some (g, _, false) when Var.Map.mem g ctx.p.closures && Var.Hashtbl.mem ctx.p.fun_names g ->
-        Known g
+    | Some (g, _, false)
+      when Var.Map.mem g ctx.p.closures && Var.Hashtbl.mem ctx.p.fun_names g -> Known g
     | _ -> Unknown
   else Unknown
 
@@ -136,10 +147,18 @@ let apply ctx x ~f ~args ~exact =
       if exact
       then
         let code = ins ctx.b "load ptr, ptr addrspace(1) %s" fv in
-        Val, true, Printf.sprintf "tailcc %s %s(%s)" vt code (pass_args ctx.b args (vt, fv))
+        ( Val
+        , true
+        , Printf.sprintf "tailcc %s %s(%s)" vt code (pass_args ctx.b args (vt, fv)) )
       else (
         ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
-        Val, true, Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args ctx.b args (vt, fv)))
+        ( Val
+        , true
+        , Printf.sprintf
+            "tailcc %s @camll_apply%d(%s)"
+            vt
+            n
+            (pass_args ctx.b args (vt, fv)) ))
 
 (* Effect handlers: the runtime switches fibers, and jumps to the closure
    to call on the fiber resumed. The result of [%perform] is the value the
@@ -165,11 +184,26 @@ let returned_closure_call ctx traps name fn args ~tail =
       (call_site ctx)
   in
   check_exn ctx traps h;
-  let msg i = ins b "load ptr addrspace(1), ptr %s" (ins b "getelementptr inbounds [3 x ptr addrspace(1)], ptr %s, iW 0, iW %d" (tls b "camll_msg") i) in
+  let msg i =
+    ins
+      b
+      "load ptr addrspace(1), ptr %s"
+      (ins
+         b
+         "getelementptr inbounds [3 x ptr addrspace(1)], ptr %s, iW 0, iW %d"
+         (tls b "camll_msg")
+         i)
+  in
   let call n =
     ctx.p.apply_arities <- IntSet.add n ctx.p.apply_arities;
     let a = List.init ~len:n ~f:msg in
-    let text = Printf.sprintf "tailcc %s @camll_apply%d(%s)" vt n (pass_args b (List.map a ~f:(fun v -> vt, v)) (vt, h)) in
+    let text =
+      Printf.sprintf
+        "tailcc %s @camll_apply%d(%s)"
+        vt
+        n
+        (pass_args b (List.map a ~f:(fun v -> vt, v)) (vt, h))
+    in
     if tail
     then (
       let r = ins b "musttail call %s" text in
@@ -253,7 +287,13 @@ let poll ctx traps =
   (* The fields of the domain state have 8 bytes *)
   let yp = ins b "load iW, ptr %s" (ins b "getelementptr inbounds i8, ptr %s, iW 8" ds) in
   let p = fresh_label b "P" and n = fresh_label b "N" in
-  emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp ult iW %s, %s" yp lim) p n unlikely;
+  emitf
+    b
+    "br i1 %s, label %%%s, label %%%s, %s"
+    (ins b "icmp ult iW %s, %s" yp lim)
+    p
+    n
+    unlikely;
   switch_to b p;
   record_sp ctx;
   let r = ins b "call ptr addrspace(1) @camll_poll()" in
@@ -273,7 +313,13 @@ let check_stack ctx traps =
   in
   let lim = ins b "load iW, ptr %s" (tls b "camll_stack_limit") in
   let o = fresh_label b "O" and n = fresh_label b "N" in
-  emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp ult iW %s, %s" sp lim) o n unlikely;
+  emitf
+    b
+    "br i1 %s, label %%%s, label %%%s, %s"
+    (ins b "icmp ult iW %s, %s" sp lim)
+    o
+    n
+    unlikely;
   switch_to b o;
   if repr_equal ctx.ret Val || not (List.is_empty traps)
   then (
@@ -303,24 +349,42 @@ let translate_instr ctx traps i =
       | Block (tag, a, _, _, _) ->
           let n = Array.length a in
           if n = 0
-          then define ctx x Val (ins ctx.b "call ptr addrspace(1) @caml_atom(iW %d) %s" tag leaf)
+          then
+            define
+              ctx
+              x
+              Val
+              (ins ctx.b "call ptr addrspace(1) @caml_atom(iW %d) %s" tag leaf)
           else if tag = Obj.double_array_tag
           then (
             let ds = Array.map a ~f:(fun y -> as_repr ctx Dbl y) in
             let v = alloc ctx ~wosize:(n * double_wosize ()) ~tag in
             Array.iteri ds ~f:(fun i d ->
-                emitf ctx.b "store double %s, ptr addrspace(1) %s" d (double_field_addr ctx.b v i));
+                emitf
+                  ctx.b
+                  "store double %s, ptr addrspace(1) %s"
+                  d
+                  (double_field_addr ctx.b v i));
             define ctx x Val v)
           else
             let vs = Array.map a ~f:(fun y -> as_val ctx y) in
             let v = alloc ctx ~wosize:n ~tag in
             Array.iteri vs ~f:(fun i y -> init_field ctx ~wosize:n v i y);
             define ctx x Val v
-      | Field (y, i, (Non_float | Immediate)) -> define ctx x Val (load_field ctx.b (as_val ctx y) i)
+      | Field (y, i, (Non_float | Immediate)) ->
+          define ctx x Val (load_field ctx.b (as_val ctx y) i)
       | Field (y, i, Float) ->
-          define ctx x Dbl (ins ctx.b "load double, ptr addrspace(1) %s" (double_field_addr ctx.b (as_val ctx y) i))
+          define
+            ctx
+            x
+            Dbl
+            (ins
+               ctx.b
+               "load double, ptr addrspace(1) %s"
+               (double_field_addr ctx.b (as_val ctx y) i))
       | Closure _ -> translate_closure ctx x
-      | Constant _ when Var.Hashtbl.mem ctx.p.statics x && repr_equal (local_repr ctx.p x) Val -> ()
+      | Constant _
+        when Var.Hashtbl.mem ctx.p.statics x && repr_equal (local_repr ctx.p x) Val -> ()
       | Constant c ->
           let r = var_repr ctx x in
           define ctx x r (Ll_data.constant_repr ctx.p.out c r)
@@ -338,11 +402,21 @@ let translate_instr ctx traps i =
           define ctx x r v)
   | Assign (x, y) ->
       let r = var_repr ctx x in
-      emitf ctx.b "store %s %s, ptr %s" (lltype r) (as_repr ctx r y) (Var.Hashtbl.find ctx.assigned x)
+      emitf
+        ctx.b
+        "store %s %s, ptr %s"
+        (lltype r)
+        (as_repr ctx r y)
+        (Var.Hashtbl.find ctx.assigned x)
   | Set_field (x, i, (Non_float | Immediate), y) ->
       let xv = as_val ctx x in
       let yv = as_val ctx y in
-      emitf ctx.b "call void @camll_modify_field(ptr addrspace(1) %s, ptr addrspace(1) %s) %s" (field_addr ctx.b xv i) yv leaf
+      emitf
+        ctx.b
+        "call void @camll_modify_field(ptr addrspace(1) %s, ptr addrspace(1) %s) %s"
+        (field_addr ctx.b xv i)
+        yv
+        leaf
   | Set_field (x, i, Float, y) ->
       let xv = as_val ctx x in
       let d = as_repr ctx Dbl y in
@@ -350,7 +424,11 @@ let translate_instr ctx traps i =
   | Offset_ref (x, n) ->
       let xv = as_val ctx x in
       let old = ins ctx.b "load iW, ptr addrspace(1) %s" xv in
-      emitf ctx.b "store iW %s, ptr addrspace(1) %s" (ins ctx.b "add iW %s, %d" old (2 * n)) xv
+      emitf
+        ctx.b
+        "store iW %s, ptr addrspace(1) %s"
+        (ins ctx.b "add iW %s, %d" old (2 * n))
+        xv
   | Array_set (x, i, y) ->
       let xv = as_val ctx x in
       let iv = untag ctx.b (as_int ctx i) in
@@ -363,16 +441,82 @@ let translate_instr ctx traps i =
         leaf
   | Event pi -> ctx.position <- Some pi
 
-let rec translate_instrs ctx traps l =
-  match l with
-  | [] -> ctx.call_position <- None
-  | i :: r ->
-      ctx.call_position <-
-        (match r with
-        | Event pi :: _ -> Some pi
-        | _ -> None);
-      translate_instr ctx traps i;
-      translate_instrs ctx traps r
+(* The blocks of the major heap whose fields are computed by the
+   instructions before them: allocated before the first of these, and each
+   field initialized once computed, so that the fields are not all live
+   across the calls computing the next ones (stack maps quadratic in their
+   number) *)
+let early_blocks ctx l =
+  let defined = Var.Hashtbl.create 16 in
+  List.iteri l ~f:(fun i instr ->
+      match instr with
+      | Let (y, _) -> Var.Hashtbl.replace defined y i
+      | _ -> ());
+  List.filter_map l ~f:(fun instr ->
+      match instr with
+      | Let (x, Block (tag, a, _, _, _))
+        when Array.length a > 256
+             && tag <> Obj.double_array_tag
+             && not (Var.Hashtbl.mem ctx.p.statics x) ->
+          let first =
+            Array.fold_left a ~init:max_int ~f:(fun m y ->
+                match Var.Hashtbl.find_opt defined y with
+                | Some i -> min m i
+                | None -> m)
+          in
+          if first = max_int then None else Some (x, tag, a, first, defined)
+      | _ -> None)
+
+let translate_instrs ctx traps l =
+  let early = early_blocks ctx l in
+  let allocated = Var.Hashtbl.create 4 in
+  let init v a ~f =
+    Array.iteri a ~f:(fun j y ->
+        if f y then init_field ctx ~wosize:(Array.length a) v j (as_val ctx y))
+  in
+  let rec loop k l =
+    match l with
+    | [] -> ctx.call_position <- None
+    | i :: r ->
+        List.iter early ~f:(fun (x, tag, a, first, defined) ->
+            if first = k
+            then (
+              Ll_data.declare
+                ctx.p.out
+                "caml_alloc"
+                "declare ptr addrspace(1) @caml_alloc(iW, i32)";
+              record_sp ctx;
+              let v =
+                ins
+                  ctx.b
+                  "call ptr addrspace(1) @caml_alloc(iW %d, i32 %d)%s"
+                  (Array.length a)
+                  tag
+                  (call_site ctx)
+              in
+              init v a ~f:(fun y ->
+                  match Var.Hashtbl.find_opt defined y with
+                  | Some d -> d < first
+                  | None -> true);
+              Var.Hashtbl.replace allocated x v));
+        ctx.call_position <-
+          (match r with
+          | Event pi :: _ -> Some pi
+          | _ -> None);
+        (match i with
+        | Let (x, Block _) when Var.Hashtbl.mem allocated x ->
+            define ctx x Val (Var.Hashtbl.find allocated x)
+        | _ -> translate_instr ctx traps i);
+        (match i with
+        | Let (y, _) ->
+            List.iter early ~f:(fun (x, _, a, _, _) ->
+                match Var.Hashtbl.find_opt allocated x with
+                | Some v -> init v a ~f:(Var.equal y)
+                | None -> ())
+        | _ -> ());
+        loop (k + 1) r
+  in
+  loop 0 l
 
 let translate_last ctx pc traps last =
   match last with
@@ -406,7 +550,8 @@ let translate_last ctx pc traps last =
         labels.(n - 1)
         (String.concat
            ~sep:" "
-           (List.init ~len:(n - 1) ~f:(fun j -> Printf.sprintf "iW %d, label %%%s" j labels.(j))))
+           (List.init ~len:(n - 1) ~f:(fun j ->
+                Printf.sprintf "iW %d, label %%%s" j labels.(j))))
   | Pushtrap (cont, x, handler) ->
       branch ctx cont;
       let h = Addr.Hashtbl.find ctx.handlers pc in
@@ -459,29 +604,32 @@ let translate_block ctx pc =
   in
   match strip_events (List.rev block.body), block.branch with
   | Let (x, Prim (Extern (name, _), args)) :: rem, Return y
-    when ctx.tailcc && List.is_empty traps && Var.equal x y && is_effect_primitive name
+    when ctx.tailcc
+         && List.is_empty traps
+         && Var.equal x y
+         && is_effect_primitive name
          && repr_equal ctx.ret Val ->
       translate_instrs ctx traps (List.rev rem);
       ignore (effect_call ctx traps name args ~tail:true)
-  | _ ->
-  match tail_call ctx block traps with
-  | Some (body, x, f, args, exact) -> (
-      translate_instrs ctx traps body;
-      (match callee ctx x ~f ~exact with
-      | Known g -> ctx.callees <- Var.Set.add g ctx.callees
-      | Unknown -> ctx.raises_self <- true);
-      let ret, raises, call = apply ctx x ~f ~args ~exact in
-      if repr_equal ret ctx.ret
-      then (
-        let r = ins ctx.b "musttail call %s" call in
-        emitf ctx.b "ret %s %s" (lltype ret) r)
-      else
-        let r = ins ctx.b "call %s" call in
-        if raises && repr_equal ret Val then check_exn ~tail:true ctx traps r;
-        return_value ctx ctx.ret (convert ctx ~from:ret ~into:ctx.ret r))
-  | None ->
-      translate_instrs ctx traps block.body;
-      translate_last ctx pc traps block.branch
+  | _ -> (
+      match tail_call ctx block traps with
+      | Some (body, x, f, args, exact) ->
+          translate_instrs ctx traps body;
+          (match callee ctx x ~f ~exact with
+          | Known g -> ctx.callees <- Var.Set.add g ctx.callees
+          | Unknown -> ctx.raises_self <- true);
+          let ret, raises, call = apply ctx x ~f ~args ~exact in
+          if repr_equal ret ctx.ret
+          then
+            let r = ins ctx.b "musttail call %s" call in
+            emitf ctx.b "ret %s %s" (lltype ret) r
+          else
+            let r = ins ctx.b "call %s" call in
+            if raises && repr_equal ret Val then check_exn ~tail:true ctx traps r;
+            return_value ctx ctx.ret (convert ctx ~from:ret ~into:ctx.ret r)
+      | None ->
+          translate_instrs ctx traps block.body;
+          translate_last ctx pc traps block.branch)
 
 (* The blocks of a function, in an order where each block comes after its
    dominators, and the handlers in scope in each of them *)
@@ -494,7 +642,7 @@ let function_blocks ctx pc =
         if Addr.Hashtbl.mem active pc then Addr.Hashtbl.replace ctx.loop_headers pc ();
         if List.length t <> List.length t'
         then failwith "llvm_of_ocaml: inconsistent exception handlers"
-    | None -> (
+    | None ->
         Addr.Hashtbl.add ctx.traps pc t;
         Addr.Hashtbl.add active pc ();
         order := pc :: !order;
@@ -515,12 +663,10 @@ let function_blocks ctx pc =
             Addr.Hashtbl.replace ctx.handlers pc h;
             visit pc1 ({ exn_var = x; handler = h } :: t);
             visit pc2 t);
-        Addr.Hashtbl.remove active pc)
+        Addr.Hashtbl.remove active pc
   in
   visit pc [];
   List.rev !order
-
-
 
 (* The definition of a function: [params] with their representations,
    then the environment *)
@@ -592,10 +738,12 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
         | None, Some (Global _) -> define ctx x r (local_name x)
         | None, _ -> Var.Hashtbl.replace ctx.values x (local_name x)
       else define ctx x r (Printf.sprintf "%%p%d" (Var.idx x)));
-  if p.polling
-     && tailcc
-     && List.exists pcs ~f:(fun pc ->
-            Option.is_some (tail_call ctx (Addr.Map.find pc p.blocks) (Addr.Hashtbl.find ctx.traps pc)))
+  if
+    p.polling
+    && tailcc
+    && List.exists pcs ~f:(fun pc ->
+        Option.is_some
+          (tail_call ctx (Addr.Map.find pc p.blocks) (Addr.Hashtbl.find ctx.traps pc)))
   then poll ctx [];
   branch ctx (pc, args);
   List.iter pcs ~f:(fun pc -> translate_block ctx pc);
@@ -618,7 +766,8 @@ let translate_function p ~fn ~name ~linkage ~tailcc ~params ~env ~ret (pc, args)
                       (List.map (List.rev incoming) ~f:(fun (v, pred) ->
                            Printf.sprintf "[ %s, %%%s ]" v pred))))))
     ctx.phis;
-  Option.iter fn ~f:(fun f -> Var.Hashtbl.replace p.summaries f (ctx.raises_self, ctx.callees));
+  Option.iter fn ~f:(fun f ->
+      Var.Hashtbl.replace p.summaries f (ctx.raises_self, ctx.callees));
   let buf = p.funs in
   Printf.bprintf
     buf
