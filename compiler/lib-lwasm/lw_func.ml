@@ -105,6 +105,8 @@ type st =
   ; b : int
   ; frame_size : int
   ; mutable push : instr list
+  ; mutable cold : ((instr list * bool) * (label * instr list)) list
+  ; lengths : int Var.Hashtbl.t
   }
 
 let local st x =
@@ -130,8 +132,13 @@ let var st x =
   | Some (Sibling d) -> [ Local_get (local st st.c.env_var); i32 (4 * d); i32_add ]
   | None -> failwith (Format.asprintf "c_of_ocaml: unbound variable %a" Var.print x)
 
+let set_length st x =
+  match Var.Hashtbl.find_opt st.lengths x with
+  | Some l -> wosize (var st x) @ [ Local_set l ]
+  | None -> []
+
 let set st x e =
-  match location st.c x with
+  (match location st.c x with
   | Some Local -> (
       match Var.Hashtbl.find_opt st.c.slots x with
       | Some i ->
@@ -139,7 +146,8 @@ let set st x e =
       | None -> e @ [ Local_set (local st x) ])
   | Some (Global _) -> global_address st x @ e @ [ Store (I32_store, 0) ]
   | Some (Env _ | Sibling _ | Static _) | None ->
-      failwith (Format.asprintf "c_of_ocaml: variable %a is not local" Var.print x)
+      failwith (Format.asprintf "c_of_ocaml: variable %a is not local" Var.print x))
+  @ set_length st x
 
 let reload st l =
   let c = st.c in
@@ -187,11 +195,13 @@ let prim_arg st a =
       { Lw_prim.a_typ = Typing.var_type st.c.out.types x
       ; a_const = None
       ; get = (fun r -> as_repr st r x)
+      ; length = Option.map (Var.Hashtbl.find_opt st.lengths x) ~f:(fun l -> [ Local_get l ])
       }
   | Pc c ->
       { Lw_prim.a_typ = Typing.constant_type c
       ; a_const = Some c
       ; get = (fun r -> constant_repr st c r)
+      ; length = None
       }
 
 let define st x r e =
@@ -215,6 +225,19 @@ let raise_ st br traps e =
   match traps with
   | [] -> return_ st e
   | { exn_var; id } :: _ -> set st exn_var (extract_exception e) @ br (-2 - id)
+
+let cold_exit st raise =
+  let key = raise, st.c.framed in
+  match List.find_opt st.cold ~f:(fun (k, _) -> Poly.equal k key) with
+  | Some (_, (l, _)) -> l
+  | None ->
+      let l = fresh_label () in
+      st.cold <- (key, (l, return_ st raise)) :: st.cold;
+      l
+
+let with_cold_exits st body =
+  List.fold_left (List.rev st.cold) ~init:body ~f:(fun body (_, (l, code)) ->
+      Block (l, None, body) :: code)
 
 let check_exn st br traps =
   is_exception_result [ Local_get st.r ]
@@ -350,16 +373,39 @@ let translate_closure st f =
 type target =
   | Direct of string
   | Indirect of int * instr list
+  | Apply of int * int * int list
+
+let apply_target ~tail n f args =
+  let f = [ Local_get f ] in
+  let args = List.map args ~f:(fun a -> Local_get a) in
+  let exact = args @ f @ field f 0 in
+  let slow = f @ args in
+  let slow_name = Printf.sprintf "camlc_apply%d_slow" n in
+  arity_closinfo f
+  @ [ i32 n; i32_eq ]
+  @
+  if tail
+  then
+    If (None, (Hint true :: exact) @ [ Return_call_indirect (value_type (n + 1)) ], [])
+    :: (slow @ [ Return_call slow_name ])
+  else
+    [ If
+        ( Some I32
+        , (Hint true :: exact) @ [ Call_indirect (value_type (n + 1)) ]
+        , slow @ [ Call slow_name ] )
+    ]
 
 let call_target t =
   match t with
   | Direct name -> [ Call name ]
   | Indirect (n, f) -> field f 0 @ [ Call_indirect (value_type (n + 1)) ]
+  | Apply (n, f, args) -> apply_target ~tail:false n f args
 
 let tail_call_target t =
   match t with
   | Direct name -> [ Return_call name ]
   | Indirect (n, f) -> field f 0 @ [ Return_call_indirect (value_type (n + 1)) ]
+  | Apply (n, f, args) -> apply_target ~tail:true n f args
 
 let apply st x ~f ~args ~exact =
   let n = List.length args in
@@ -384,7 +430,12 @@ let apply st x ~f ~args ~exact =
       then Indirect (n, fe), List.concat args @ fe
       else (
         apply_arity st.c.out n;
-        Direct (Printf.sprintf "camlc_apply%d" n), fe @ List.concat args)
+        let t = fresh st.e I32 in
+        let ts = List.map args ~f:(fun _ -> fresh st.e I32) in
+        ( Apply (n, t, ts)
+        , fe
+          @ [ Local_set t ]
+          @ List.concat (List.map2 args ts ~f:(fun a x -> a @ [ Local_set x ])) ))
 
 let boxing_prelude st br traps x ~f ~args ~exact =
   let boxed =
@@ -438,11 +489,12 @@ let poll st ~on_exn vars =
   poll_needed st.e
   @ [ If
         ( None
-        , (if n = 0
+        , Hint false
+          :: (if n = 0
            then []
            else
              get_sp st.e
-             @ [ i32 (4 * n); i32_sub; Local_tee pp ]
+             @ [ i32 (4 * n); i32_sub; Local_set pp ]
              @ thread st.e
              @ [ Local_get pp; Store (I32_store, sp_offset) ]
              @ List.concat
@@ -529,7 +581,8 @@ let translate_instr st br traps (i : Code.instr) =
               @ List.concat
                   (List.mapi args ~f:(fun i a ->
                        [ Local_get argv ] @ a.Lw_prim.get Value @ [ Store (I32_store, 4 * i) ]))
-              @ [ Global_get (got_func st.e.m name); Local_get argv; i32 n ]
+              @ primitive_address st.e.m name ~arity:n
+              @ [ Local_get argv; i32 n ]
               @ call_v st.e "camlc_ccallv" 3
               @ [ Local_set st.r ]
               @ shadow_free st argv n
@@ -537,8 +590,17 @@ let translate_instr st br traps (i : Code.instr) =
               @ define st x Value [ Local_get st.r ]
           | Checked e ->
               e @ [ Local_set st.r ] @ check_exn st br traps @ define st x Value [ Local_get st.r ]
-          | Guarded (check, r, e) ->
-              check @ [ Local_set st.r ] @ check_exn st br traps @ define st x r e)
+          | Guarded (check, r, e) -> (
+              match List.rev check with
+              | If (Some I32, raise, [ I32_const 1l ]) :: cond when List.is_empty traps ->
+                  List.rev cond
+                  @ [ If (None, [ Hint false; Br (cold_exit st raise) ], []) ]
+                  @ define st x r e
+              | If (Some I32, raise, [ I32_const 1l ]) :: cond ->
+                  List.rev cond
+                  @ [ If (None, raise @ [ Local_set st.r ] @ check_exn st br traps, []) ]
+                  @ define st x r e
+              | _ -> check @ [ Local_set st.r ] @ check_exn st br traps @ define st x r e))
       | Prim (p, args) -> (
           let args = List.map args ~f:(fun a -> (prim_arg st a).get Value) in
           let plain e = define st x Value e in
@@ -614,7 +676,100 @@ let translate_last st br traps (last : Code.last) =
 
 let entry_node = -1
 
-let translate_function
+let osr_period = 10000
+
+let osr_entries ~fn ~name blocks (ctx : fctx) live_in pc =
+  let state = Addr.Hashtbl.create 16 in
+  let back = ref [] in
+  let preds = Addr.Hashtbl.create 16 in
+  let rec visit pc =
+    Addr.Hashtbl.add state pc true;
+    Code.fold_children
+      blocks
+      pc
+      (fun pc' () ->
+        Addr.Hashtbl.add preds pc' pc;
+        match Addr.Hashtbl.find_opt state pc' with
+        | Some true -> back := (pc, pc') :: !back
+        | Some false -> ()
+        | None -> visit pc')
+      ();
+    Addr.Hashtbl.replace state pc false
+  in
+  visit pc;
+  let inner = ref Addr.Set.empty in
+  let recursive = ref Addr.Set.empty in
+  let calls_itself pc =
+    match fn with
+    | None -> false
+    | Some fn ->
+        List.exists (Addr.Map.find pc blocks).body ~f:(fun i ->
+            match i with
+            | Let (_, Apply { f; _ }) -> Var.equal f fn
+            | _ -> false)
+  in
+  List.iter !back ~f:(fun (src, h) ->
+      let body = Addr.Hashtbl.create 16 in
+      let rec up pc =
+        if not (Addr.Hashtbl.mem body pc)
+        then (
+          Addr.Hashtbl.add body pc ();
+          List.iter (Addr.Hashtbl.find_all preds pc) ~f:up)
+      in
+      Addr.Hashtbl.add body h ();
+      up src;
+      if Addr.Hashtbl.fold (fun pc () b -> b || calls_itself pc) body false
+      then recursive := Addr.Set.add h !recursive;
+      List.iter !back ~f:(fun (_, h') ->
+          if h' <> h && Addr.Hashtbl.mem body h' then inner := Addr.Set.add h' !inner));
+  let headers =
+    ref
+      (Addr.Set.diff
+         (List.fold_left !back ~init:Addr.Set.empty ~f:(fun s (_, h) -> Addr.Set.add h s))
+         !inner)
+  in
+  let size h =
+    let seen = Addr.Hashtbl.create 16 in
+    let rec visit pc n =
+      if Addr.Hashtbl.mem seen pc
+      then n
+      else (
+        Addr.Hashtbl.add seen pc ();
+        Code.fold_children
+          blocks
+          pc
+          visit
+          (n + 1 + List.length (Addr.Map.find pc blocks).body))
+    in
+    visit h 0
+  in
+  let total = size pc in
+  let budget = ref (total + 200) in
+  Addr.Set.fold
+    (fun h acc ->
+      let n = size h in
+      if List.is_empty (Addr.Hashtbl.find ctx.traps h)
+         && (not (Addr.Set.mem h !recursive))
+         && n <= !budget
+      then (
+        budget := !budget - n;
+        let block = Addr.Map.find h blocks in
+        let live =
+          Var.Set.elements (Addr.Hashtbl.find live_in h)
+          |> List.filter ~f:(fun x ->
+              (not (List.mem ~eq:Var.equal x block.params))
+              && (not (Var.equal x ctx.env_var))
+              &&
+              match location ctx x with
+              | Some Local -> true
+              | _ -> false)
+        in
+        Addr.Map.add h (Printf.sprintf "%s$osr%d" name h, block.params @ live) acc)
+      else acc)
+    !headers
+    Addr.Map.empty
+
+let rec translate_function
     mc
     facts
     global_flow_info
@@ -628,6 +783,8 @@ let translate_function
     ~static_env
     ~source_name
     ~raises
+    ?ret
+    ?osr
     (pc, args) =
   let a =
     analyze
@@ -643,9 +800,16 @@ let translate_function
       ~static_env
       ~source_name
       ~raises
+      ?ret
       (pc, args)
   in
   let ctx = a.ctx in
+  let root = Option.is_none osr in
+  let osr =
+    match osr with
+    | Some o -> o
+    | None -> osr_entries ~fn ~name blocks ctx a.live_in pc
+  in
   let nparams = List.length params + if List.is_empty env then 0 else 1 in
   let e = { m = mc.m; locals = { next = nparams; types = [] } } in
   let vars = Var.Hashtbl.create 64 in
@@ -665,8 +829,31 @@ let translate_function
     ; b = fresh e I32
     ; frame_size = a.frame_size
     ; push = []
+    ; cold = []
+    ; lengths = Var.Hashtbl.create 8
     }
   in
+  let defined = Var.Hashtbl.create 64 in
+  List.iter params ~f:(fun x -> Var.Hashtbl.replace defined x ());
+  let each_instr f =
+    List.iter a.pcs ~f:(fun pc -> List.iter (Addr.Map.find pc blocks).body ~f)
+  in
+  List.iter a.pcs ~f:(fun pc ->
+      List.iter (Addr.Map.find pc blocks).params ~f:(fun x ->
+          Var.Hashtbl.replace defined x ()));
+  each_instr (fun i ->
+      match i with
+      | Let (x, _) | Assign (x, _) -> Var.Hashtbl.replace defined x ()
+      | _ -> ());
+  each_instr (fun i ->
+      match i with
+      | Let (_, Prim (Extern (("caml_check_bound" | "caml_check_bound_float"), _), Pv x :: _))
+        when Var.Hashtbl.mem defined x
+             && repr_equal (var_repr ctx x) Value
+             && not (Var.Hashtbl.mem st.lengths x) ->
+          Var.Hashtbl.replace st.lengths x (fresh e I32)
+      | _ -> ());
+  let counter = if Addr.Map.is_empty osr then -1 else fresh e I32 in
   let overflow_return =
     if raises
     then call_v e "camlc_stack_overflow" 0 @ [ Return ]
@@ -701,10 +888,12 @@ let translate_function
       below (segment_limit e)
       @ [ If
             ( None
-            , below (stack_limit e) @ [ If (None, overflow_return, []) ] @ segment_code ()
+            , (Hint false :: below (stack_limit e))
+              @ [ If (None, overflow_return, []) ]
+              @ segment_code ()
             , [] )
         ]
-    else below (stack_limit e) @ [ If (None, overflow_return, []) ]
+    else below (stack_limit e) @ [ If (None, Hint false :: overflow_return, []) ]
   in
   let alloc_frame ~restartable ~from =
     get_sp e
@@ -744,10 +933,10 @@ let translate_function
         match Var.Hashtbl.find_opt ctx.slots x with
         | Some i -> [ Local_get st.fp; Local_get (local st x); Store (I32_store, 4 * i) ]
         | None -> [])
-    @
-    match Var.Hashtbl.find_opt ctx.slots ctx.env_var with
-    | Some i -> [ Local_get st.fp; Local_get (nparams - 1); Store (I32_store, 4 * i) ]
-    | None -> []
+    @ (match Var.Hashtbl.find_opt ctx.slots ctx.env_var with
+      | Some i -> [ Local_get st.fp; Local_get (nparams - 1); Store (I32_store, 4 * i) ]
+      | None -> [])
+    @ List.concat_map params ~f:(set_length st)
   in
   let emit_block pc br =
     let block = Addr.Map.find pc blocks in
@@ -773,9 +962,43 @@ let translate_function
            |> Var.Set.elements
            |> List.filter ~f:(fun x -> gc_value ctx x)
            |> List.map ~f:(fun x -> local st x))));
+    (match Addr.Map.find_opt pc osr with
+    | Some (osr_name, osr_params) when List.is_empty traps ->
+        emit
+          [ Local_get counter
+          ; i32 1
+          ; i32_sub
+          ; Local_tee counter
+          ; i32 0
+          ; i32_le_s
+          ; If
+              ( None
+              , Hint false
+                :: List.map osr_params ~f:(fun x -> Local_get (local st x))
+                @ (if List.is_empty env then [] else [ Local_get (nparams - 1) ])
+                @ (if ctx.framed then pop_frame st else [])
+                @ [ Return_call osr_name ]
+              , [] )
+          ]
+    | Some _ | None -> ());
     let translate_body ?(live_end = live_out ctx a.live_in pc) body =
       let body = Array.of_list body in
       let live_after = a.live_after_body ~live_end body in
+      let needed_after = Array.make (Array.length body) live_end in
+      let need = ref live_end in
+      for k = Array.length body - 1 downto 0 do
+        let i = body.(k) in
+        needed_after.(k) <- !need;
+        let n =
+          match instr_defs i with
+          | Some x -> Var.Set.remove x !need
+          | None -> !need
+        in
+        need :=
+          match gc_point ctx i with
+          | `Call | `Alloc -> instr_uses ctx i Var.Set.empty
+          | `No | `Raise -> instr_uses ctx i n
+      done;
       Array.iteri body ~f:(fun k i ->
           (match gc_point ctx i with
           | (`Call | `Alloc) as g when ctx.framed ->
@@ -794,7 +1017,7 @@ let translate_function
                 | Some x -> Var.Set.remove x live_after.(k)
                 | None -> live_after.(k)
               in
-              emit (reload st (Var.Set.elements live))
+              emit (reload st (Var.Set.elements (Var.Set.inter live needed_after.(k))))
           | `No | `Raise -> ())
     in
     let tail_call =
@@ -866,10 +1089,19 @@ let translate_function
           code
         in
         if n = entry_node
-        then prologue () @ branch_to st br (pc, args)
+        then
+          prologue ()
+          @ (if counter >= 0 then [ i32 osr_period; Local_set counter ] else [])
+          @ branch_to st br (pc, args)
         else if n < entry_node
         then emit_handler n br
         else emit_block n br)
+  in
+  let body =
+    Lw_opt.peephole
+      (Lw_opt.cache_globals
+         ~fresh:(fun () -> fresh e I32)
+         (with_cold_exits st (body @ [ Unreachable ]) @ [ Unreachable ]))
   in
   add_func
     mc.m
@@ -881,5 +1113,27 @@ let translate_function
         ; results = [ wasm_type ctx.ret ]
         }
     ; f_locals = List.rev e.locals.types
-    ; f_body = body @ [ Unreachable ]
-    }
+    ; f_body = body
+    };
+  if root
+  then
+    Addr.Map.iter
+      (fun h (osr_name, osr_params) ->
+        translate_function
+          mc
+          facts
+          global_flow_info
+          blocks
+          closures
+          ~fn:None
+          ~name:osr_name
+          ~params:osr_params
+          ~param_reprs:(List.map osr_params ~f:(fun x -> var_repr ctx x))
+          ~env
+          ~static_env
+          ~source_name
+          ~raises
+          ~ret:ctx.ret
+          ~osr
+          (h, (Addr.Map.find h blocks).params))
+      osr

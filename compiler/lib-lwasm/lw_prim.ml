@@ -28,6 +28,7 @@ type parg =
   { a_typ : Typing.typ
   ; a_const : constant option
   ; get : repr -> instr list
+  ; length : instr list option
   }
 
 type prim =
@@ -45,7 +46,10 @@ let classification out name (args : parg list) =
 
 let ccall env name args =
   let n = List.length args in
-  [ Global_get (got_func env.m name) ]
+  (if Option.is_some (String.drop_prefix ~prefix:"camlc_" name)
+   then [ Global_get (got_func env.m name) ]
+   else
+     primitive_address env.m name ~arity:n)
   @ List.concat args
   @ call_v env (Printf.sprintf "camlc_ccall%d" n) (n + 1)
 
@@ -223,6 +227,73 @@ let ba_offset env vb dims fortran idx =
 
 let ba_data b = [ Local_get b; Load (I32_load, 0) ]
 
+let ba_generic env name n a =
+  let get = Char.equal name.[8] 'g' in
+  let dims = if get then n - 1 else n - 2 in
+  let offset, b = ba_offset env (a 0) dims false (List.init ~len:dims ~f:(fun d -> a (d + 1))) in
+  let ofs = fresh env I32 in
+  let out = fresh_label () in
+  let slow = fresh_label () in
+  let int = fresh_label () in
+  let i8s = fresh_label () in
+  let u8 = fresh_label () in
+  let i16s = fresh_label () in
+  let u16 = fresh_label () in
+  let addr shift =
+    ba_data b @ [ Local_get ofs ] @ (if shift > 0 then [ i32 shift; i32_shl ] else []) @ [ i32_add ]
+  in
+  let case shift load store =
+    if get
+    then val_long (addr shift @ [ Load (load, 0) ]) @ [ Br out ]
+    else addr shift @ long_val (a (n - 1)) @ [ Store (store, 0); val_unit; Br out ]
+  in
+  let dispatch =
+    offset
+    @ [ Local_tee ofs
+      ; i32 0
+      ; i32_lt_s
+      ; Br_if slow
+      ; Local_get b
+      ; Load (I32_load, 8)
+      ; i32 0x100
+      ; i32_and
+      ; Br_if slow
+      ; Local_get b
+      ; Load (I32_load, 8)
+      ; i32 0xff
+      ; i32_and
+      ; Br_table ([ slow; slow; i8s; u8; i16s; u16; slow; slow; int; slow; slow; slow; u8 ], slow)
+      ]
+  in
+  let nest =
+    List.fold_left
+      [ i8s, case 0 I32_load8_s I32_store8
+      ; u8, case 0 I32_load8_u I32_store8
+      ; i16s, case 1 I32_load16_s I32_store16
+      ; u16, case 1 I32_load16_u I32_store16
+      ; int, case 2 I32_load I32_store
+      ]
+      ~init:dispatch
+      ~f:(fun body (l, code) -> Block (l, None, body) :: code)
+  in
+  [ Block (out, Some I32, (Block (slow, None, nest) :: ccall env name (List.init ~len:n ~f:a))) ]
+
+let ba_dim env name a =
+  let d = Char.code name.[11] - Char.code '1' in
+  let b = fresh env I32 in
+  a 0
+  @ [ i32 4
+    ; i32_add
+    ; Local_tee b
+    ; Load (I32_load, 4)
+    ; i32 d
+    ; i32_gt_s
+    ; If
+        ( Some I32
+        , val_long [ Local_get b; Load (I32_load, 16 + (4 * d)) ]
+        , ccall env name [ a 0 ] )
+    ]
+
 let ba_element (kind : Optimization_hint.Bigarray.kind) =
   match kind with
   | Float32 -> 4, `F32
@@ -241,6 +312,11 @@ let translate env data name (args : parg list) =
   let n = List.length args in
   let arg r i = (List.nth args i).get r in
   let value i = arg Value i in
+  let wosize_of i =
+    match (List.nth args i).length with
+    | Some l -> l
+    | None -> wosize (value i)
+  in
   let unit_name i =
     match (List.nth args i).a_const with
     | Some (String s | NativeString (Byte s | Utf (Utf8 s))) -> s
@@ -621,22 +697,21 @@ let translate env data name (args : parg list) =
                   | "caml_ba_get_3"
                   | "caml_ba_set_1"
                   | "caml_ba_set_2"
-                  | "caml_ba_set_3"
-                  | "caml_ba_dim_1"
-                  | "caml_ba_dim_2"
-                  | "caml_ba_dim_3" )
-                , _ ) -> Checked (ccall env name (List.init ~len:n ~f:a))
+                  | "caml_ba_set_3" )
+                , _ ) -> Checked (ba_generic env name n a)
+              | ("caml_ba_dim_1" | "caml_ba_dim_2" | "caml_ba_dim_3"), 1 ->
+                  Checked (ba_dim env name a)
               | "caml_check_bound", 2 ->
                   Guarded
                     ( long_val (a 1)
-                      @ wosize (a 0)
+                      @ wosize_of 0
                       @ [ i32_ge_u; If (Some I32, raise_bound_error env, [ val_unit ]) ]
                     , Value
                     , a 0 )
               | "caml_check_bound_float", 2 ->
                   Guarded
                     ( long_val (a 1)
-                      @ wosize (a 0)
+                      @ wosize_of 0
                       @ [ i32 1; i32_shr_u; i32_ge_u; If (Some I32, raise_bound_error env, [ val_unit ]) ]
                     , Value
                     , a 0 )
@@ -666,11 +741,27 @@ let translate env data name (args : parg list) =
                       ; i32_eq
                       ; If
                           ( Some I32
+                          , box_double
+                              env
+                              (x @ long_val (a 1) @ [ i32 3; i32_shl; i32_add; Load (F64_load, 0) ])
+                          , field_addr x (a 1) @ [ Load (I32_load, 0) ] )
+                      ])
+              | "caml_array_unsafe_set", 3 ->
+                  let s, x = tmp env I32 (a 0) in
+                  plain
+                    (s
+                    @ tag_val x
+                    @ [ i32 Obj.double_array_tag
+                      ; i32_eq
+                      ; If
+                          ( None
                           , x
                             @ long_val (a 1)
-                            @ [ i32 3; i32_shl; i32_add; Load (F64_load, 0) ]
-                            @ call env "caml_copy_double" [ F64 ] [ I32 ]
-                          , field_addr x (a 1) @ [ Load (I32_load, 0) ] )
+                            @ [ i32 3; i32_shl; i32_add ]
+                            @ a 2
+                            @ [ Load (F64_load, 0); Store (F64_store, 0) ]
+                          , modify env (field_addr x (a 1)) (a 2) )
+                      ; val_unit
                       ])
               | "caml_array_unsafe_set_addr", 3 ->
                   plain (modify env (field_addr (a 0) (a 1)) (a 2) @ [ val_unit ])

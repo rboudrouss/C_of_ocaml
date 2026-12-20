@@ -31,3 +31,56 @@ C text:
   `__memory_base` and `__table_base`, `GOT.mem`/`GOT.func` imports). It also
   coalesces locals, which keeps the frames of the engine small (deep
   recursions).
+- `lw_compile.ml` is the entry point (`.cmo`, `.cma` or a linked program),
+  also used by the in-browser playground (`compiler/lwasm-playground`).
+
+## Performance
+
+V8 compiles wasm in two tiers: Liftoff, a baseline compiler, then TurboFan.
+Unlike LLVM for the C backend, neither optimizes much, so the backend does
+some of the work itself:
+
+- No on-stack replacement: V8 swaps in the TurboFan code of a function only
+  at its next call, so a function running a long loop (the toplevel of a
+  program, `main`) stays in Liftoff, 2 to 3 times slower. For each outermost
+  loop header of a function, outside exception handlers, `lw_func.ml` emits
+  a copy of the function starting at that header, taking the live variables
+  as parameters. A counter decremented at the header jumps to it
+  (`return_call`) every 10000 iterations, and from it to itself: each jump
+  is a new call, which runs the optimized code once it is ready. Not for
+  a loop calling the function itself (`tak`), which is entered often
+  enough.
+- No value stays in a register across a call in V8's code, and TurboFan
+  then tends to spill it on the hot paths too: a cold call in a hot loop (raising `Invalid_argument "index out of bounds"`)
+  slows the whole loop down, twice for a quicksort. The checks that raise
+  outside an exception handler branch to code at the end of the function
+  instead, shared by the checks of the same kind. Other cold paths (the
+  minor GC, polling, the stack checks, the OSR counter) are marked as such
+  with branch hints (`metadata.code.branch_hint`, used by V8 since 13.x).
+- An application of an unknown function checks its arity and calls its
+  code inline, as `camlc_applyN` does in C, rather than calling
+  `camlc_applyN`: V8 inlines an indirect call speculatively, from the
+  functions it has seen called there, which works at each call site but not
+  in a function shared by all of them (method calls, 1.7 times faster).
+- The size of an array is read once, where the array is defined, for its
+  bound checks (LLVM moves the read out of the loops).
+- `lw_opt.ml`: the imported globals (`__memory_base`, the GOT) used several
+  times in a function are read once, as is the pointer to the domain state.
+  A peephole pass folds constants, folds constant offsets into loads and
+  stores, and branches on comparisons instead of materializing OCaml
+  booleans.
+- Small leaf functions (no loop, no closure, not recursive) are inlined by
+  js_of_ocaml's inliner (`--enable inline-small`, the default with this
+  backend), which LLVM does for the C backend.
+- The write barrier stores directly when the old and the new values are
+  both integers.
+- After a call or an allocation, a variable is reloaded from the shadow
+  stack only if it is used before the next one (or at the end of the
+  block): the C backend reloads all of them and lets LLVM remove the dead
+  loads. With 2700 array literals in one function (crout_decomposition),
+  that made the module 9 MB instead of 360 KB.
+- The generic accesses compiled inline, as in `camlc.h`: a bigarray of
+  unknown kind (C layout, kinds without boxing), the float of an array of
+  unknown kind (boxed by an inline allocation, not `caml_copy_double`),
+  the store into an array of unknown kind. A call to a function of the host
+  is slower than within a module (qr_decomposition 4 times faster).

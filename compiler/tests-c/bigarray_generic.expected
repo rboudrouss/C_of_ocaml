@@ -1,0 +1,15 @@
+int 4000005 3000002 1999999 999996 -7
+int8s 50 0 -50 -100
+int8u 240 170 100 30
+int16s 30000 10000 -10000 -30000
+int16u 65000 45000 25000 5000
+char c b a
+float64 2. 1. 0.
+int32 1 0 -1
+fortran 10 30
+2d 0 12 2 3
+index out of bounds
+index out of bounds
+index out of bounds
+index out of bounds
+Bigarray.get: wrong number of indices
