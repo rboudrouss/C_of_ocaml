@@ -523,9 +523,9 @@ let read_file name =
   close_in ic;
   s
 
-(* The vectorizer of straight-line code runs after the statepoints are
-   made explicit: it would make vectors of values, which the rewriting of
-   statepoints of LLVM 23 does not handle *)
+(* No vectorizer of straight-line code: its vectors of values are not
+   handled by the rewriting of statepoints of LLVM 23, and a vector read of
+   fields just written one by one stalls the processor (nbody on Zen) *)
 
 (* The tail calls left after the optimizations need no statepoint: their
    frame is gone. They are marked once the inlining is done, which turns the
@@ -816,7 +816,7 @@ let () =
           run
             (Printf.sprintf
                "%s \
-                -passes='always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine<no-verify-fixpoint>,simplifycfg)' \
+                -passes='always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),rewrite-statepoints-for-gc,function(instcombine<no-verify-fixpoint>,simplifycfg)' \
                 %s -o %s"
                !opt
                (quote (file "program.tail.ll"))
