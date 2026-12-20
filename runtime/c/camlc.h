@@ -535,13 +535,6 @@ static inline value camlc_check_bound_gen(value a, value i)
   return Val_unit;
 }
 
-static inline value camlc_array_unsafe_get(value a, value i)
-{
-  if (Camlc_tag_val(a) == Double_array_tag)
-    return caml_copy_double(Double_flat_field(a, Long_val(i)));
-  return Field(a, Long_val(i));
-}
-
 /* [caml_string_length], inline */
 static inline mlsize_t camlc_string_length(value s)
 {
@@ -725,6 +718,13 @@ static inline value camlc_box_double(double d)
   value v = camlc_alloc_small(Double_wosize, Double_tag);
   Store_double_val(v, d);
   return v;
+}
+
+static inline value camlc_array_unsafe_get(value a, value i)
+{
+  if (Camlc_tag_val(a) == Double_array_tag)
+    return camlc_box_double(Double_flat_field(a, Long_val(i)));
+  return Field(a, Long_val(i));
 }
 
 /* Boxed integers, as [caml_copy_int32]... allocate them: custom blocks
