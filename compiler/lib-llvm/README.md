@@ -143,6 +143,6 @@ stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
 `compiler/bin-llvm_of_ocaml/llvm_of_ocaml.ml`: `opt -passes=default<O3>`
 (without the vectorization of straight-line code), the marking of the tail
 calls and of the allocations left, `opt` (inlining of the allocations,
-statepoints, then vectorization), `llc -relocation-model=static`, and a link
+statepoints), `llc -relocation-model=static`, and a link
 with `clang -no-pie`. `--keep DIR` keeps the intermediate files;
 `LLVM_OF_OCAML_VERBOSE=1` prints the commands.
