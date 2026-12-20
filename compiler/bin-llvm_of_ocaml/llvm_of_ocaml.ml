@@ -613,6 +613,7 @@ let () =
       (* A hack for the engines of WebAssembly *)
       Config.Flag.disable "loop-reentry";
       Config.Flag.enable "native-backend-type";
+      Config.Flag.enable "unbox-refs-in-handlers";
       Config.Flag.enable "native-backtraces";
       (* Small functions are inlined at their calls: LLVM would inline them
          anyway, after the optimizations of the intermediate code *)

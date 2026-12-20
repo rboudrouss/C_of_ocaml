@@ -148,6 +148,8 @@ module Flag = struct
   let native_backend_type = o ~name:"native-backend-type" ~default:false
 
   let native_backtraces = o ~name:"native-backtraces" ~default:false
+
+  let unbox_refs_in_handlers = o ~name:"unbox-refs-in-handlers" ~default:false
 end
 
 module Param = struct
