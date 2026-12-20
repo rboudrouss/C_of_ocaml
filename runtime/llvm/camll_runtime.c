@@ -261,21 +261,61 @@ struct camll_location {
   const struct camll_location *next;
 };
 
+struct camll_stackmap_location;
+
 /* The locations of the calls, by their indices in the stack maps */
 extern const struct camll_location *const camll_locations[]
   __attribute__((weak));
 
+/* A call site, in a hash table that the GC reads for each frame: what it
+   does not read is in [camll_frame_info] */
 struct camll_frame {
   uintptr_t ra;
   uint32_t stack_size;
   uint16_t nslots;   /* Slots holding values */
   uint16_t nderived; /* Pairs (base, derived pointer) */
-  int32_t *ofs;      /* [nslots] offsets, then [nderived] pairs */
-  struct camll_layout *layout;
-  const struct camll_location *loc; /* Of the call ([NULL]: unknown) */
+  uint32_t ofs;      /* Index of the offsets in [camll_frame_ofs] */
+  uint32_t layout;   /* Index in [camll_layouts], plus [CAMLL_HAS_INFO] */
 };
 
+#define CAMLL_HAS_INFO 0x80000000u
+
+/* The locations of the call, computed when first needed from the indices
+   [deopt] of the stack map record; after the [nslots] offsets of the slots
+   then the [nderived] pairs, when the record has such indices */
+struct camll_frame_info {
+  const struct camll_location *loc;
+  const struct camll_stackmap_location *deopt;
+  uint32_t ndeopt;
+  uint32_t loc_known;
+};
+
+#define CAMLL_INFO_WORDS (sizeof(struct camll_frame_info) / sizeof(int32_t))
+
 static struct camll_frame *camll_frames = NULL;
+static int32_t *camll_frame_ofs = NULL;
+static struct camll_layout *camll_layouts = NULL;
+
+static inline uint32_t camll_even(uint32_t n) { return (n + 1) & ~1u; }
+
+static inline struct camll_frame_info *camll_info(struct camll_frame *f)
+{
+  if (!(f->layout & CAMLL_HAS_INFO)) return NULL;
+  return (struct camll_frame_info *)(camll_frame_ofs + f->ofs
+                                     + camll_even(f->nslots + 2 * f->nderived));
+}
+
+static inline int32_t *camll_ofs(struct camll_frame *f)
+{
+  return camll_frame_ofs + f->ofs;
+}
+
+#ifdef CAMLL_PORTABLE
+static inline struct camll_layout *camll_layout(struct camll_frame *f)
+{
+  return &camll_layouts[f->layout & ~CAMLL_HAS_INFO];
+}
+#endif
 static uintptr_t camll_frames_mask = 0;
 
 static inline uintptr_t camll_hash_ra(uintptr_t ra)
@@ -354,25 +394,91 @@ camll_chain_locations(const struct camll_location *l,
   return c;
 }
 
+/* The locations of the call of [f]: those of the calls it was inlined in
+   first */
+static const struct camll_location *camll_frame_loc(struct camll_frame *f)
+{
+  struct camll_frame_info *info = camll_info(f);
+  const struct camll_location *loc;
+  if (info == NULL) return NULL;
+  if (__atomic_load_n(&info->loc_known, __ATOMIC_ACQUIRE))
+    return info->loc;
+  loc = NULL;
+  for (uint32_t j = 0; j < info->ndeopt && camll_locations != NULL; j++) {
+    if (info->deopt[j].kind != CAMLL_LOC_CONSTANT) break;
+    loc = camll_chain_locations(camll_locations[info->deopt[j].offset], loc);
+  }
+  info->loc = loc;
+  __atomic_store_n(&info->loc_known, 1, __ATOMIC_RELEASE);
+  return loc;
+}
+
+/* At most the size of the offsets of a stack map record and of its
+   [camll_frame_info], in [int32_t] */
+static uintptr_t camll_record_words(const struct camll_stackmap_location *locs,
+                                    int n)
+{
+  uintptr_t words = 0;
+  if (n < 3) return 0;
+  for (int j = 3 + locs[2].offset; j < n; j++)
+    words += locs[j].size / sizeof(value) + 1;
+  return CAMLL_INFO_WORDS + 2 * words + 2;
+}
+
+static uintptr_t camll_ofs_next = 0;
+
+/* The insertions into the table wait for the prefetching of their bucket */
+#define CAMLL_PENDING 16
+static struct camll_frame camll_pending[CAMLL_PENDING];
+static unsigned camll_npending = 0;
+
+static void camll_insert_frame(struct camll_frame *f)
+{
+  uintptr_t i = camll_hash_ra(f->ra) & camll_frames_mask;
+  while (camll_frames[i].ra != 0) {
+    if (camll_frames[i].ra == f->ra)
+      caml_fatal_error("llvm_of_ocaml: duplicate stack map record");
+    i = (i + 1) & camll_frames_mask;
+  }
+  camll_frames[i] = *f;
+}
+
+static void camll_queue_frame(struct camll_frame *f)
+{
+  struct camll_frame *slot = &camll_pending[camll_npending % CAMLL_PENDING];
+  __builtin_prefetch(&camll_frames[camll_hash_ra(f->ra) & camll_frames_mask], 1);
+  if (camll_npending >= CAMLL_PENDING) camll_insert_frame(slot);
+  *slot = *f;
+  camll_npending++;
+}
+
+static void camll_flush_frames(void)
+{
+  unsigned n = camll_npending < CAMLL_PENDING ? camll_npending : CAMLL_PENDING;
+  for (unsigned k = 0; k < n; k++)
+    camll_insert_frame(&camll_pending[(camll_npending - n + k) % CAMLL_PENDING]);
+  camll_npending = 0;
+}
+
 static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
-                            struct camll_layout *layout,
+                            uint32_t layout,
                             const struct camll_stackmap_location *locs, int n)
 {
   /* Locations: the calling convention, the flags, the number of
      deoptimization arguments, these arguments, then pairs (base, derived
      pointer), possibly vectors */
   int32_t *ofs;
-  int nslots = 0, nderived = 0, ndeopt, first, words = 0;
-  uintptr_t i;
+  struct camll_frame_info *info;
+  int nslots = 0, nderived = 0, ndeopt, first;
+  uintptr_t index = camll_ofs_next;
+  struct camll_frame fr;
   if (n < 3 || locs[2].kind != CAMLL_LOC_CONSTANT)
     caml_fatal_error("llvm_of_ocaml: unexpected stack map record");
   ndeopt = locs[2].offset;
   first = 3 + ndeopt;
   if ((n - first) % 2 != 0)
     caml_fatal_error("llvm_of_ocaml: unexpected stack map record");
-  for (int j = first; j < n; j++) words += locs[j].size / sizeof(value) + 1;
-  ofs = malloc(sizeof(int32_t) * (2 * words + 1));
-  if (ofs == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
+  ofs = camll_frame_ofs + index;
   /* The slots of the base pointers, each once */
   for (int j = first; j < n; j += 2) {
     int k;
@@ -399,34 +505,37 @@ static void camll_add_frame(uintptr_t ra, uint64_t stack_size,
       nderived++;
     }
   }
-  i = camll_hash_ra(ra) & camll_frames_mask;
-  while (camll_frames[i].ra != 0) {
-    if (camll_frames[i].ra == ra)
-      caml_fatal_error("llvm_of_ocaml: duplicate stack map record");
-    i = (i + 1) & camll_frames_mask;
-  }
   if (stack_size > UINT32_MAX)
     caml_fatal_error("llvm_of_ocaml: dynamic frame size");
-  /* The locations of the call: those of the calls it was inlined in
-     first */
-  camll_frames[i].loc = NULL;
-  for (int j = 3; j < first && camll_locations != NULL; j++) {
-    if (locs[j].kind != CAMLL_LOC_CONSTANT) break;
-    camll_frames[i].loc =
-      camll_chain_locations(camll_locations[locs[j].offset],
-                            camll_frames[i].loc);
+  camll_ofs_next = index + camll_even(nslots + 2 * nderived);
+  if (ndeopt > 0) {
+    info = (struct camll_frame_info *)(camll_frame_ofs + camll_ofs_next);
+    info->loc = NULL;
+    info->deopt = locs + 3;
+    info->ndeopt = ndeopt;
+    info->loc_known = 0;
+    camll_ofs_next += CAMLL_INFO_WORDS;
+    layout |= CAMLL_HAS_INFO;
   }
-  camll_frames[i].ra = ra;
-  camll_frames[i].stack_size = stack_size;
-  camll_frames[i].nslots = nslots;
-  camll_frames[i].nderived = nderived;
-  camll_frames[i].ofs = ofs;
-  camll_frames[i].layout = layout;
+  fr.ra = ra;
+  fr.stack_size = stack_size;
+  fr.nslots = nslots;
+  fr.nderived = nderived;
+  fr.ofs = index;
+  fr.layout = layout;
+  camll_queue_frame(&fr);
 }
 
-/* Parse a stack map section into the table, or count its records when
-   [count] is not NULL; returns its end */
-static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
+struct camll_stackmap_count {
+  uintptr_t records, functions, words;
+};
+
+/* Parse a stack map section into the table, or count its records, functions
+   and slot offsets when [count] is not NULL; returns its end */
+static uint32_t camll_layouts_next = 0;
+
+static const uint8_t *camll_parse_stackmap(const uint8_t *p,
+                                           struct camll_stackmap_count *count)
 {
   uint32_t nfun, nconst, nrec;
   const uint8_t *fun, *rec;
@@ -435,7 +544,10 @@ static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
   memcpy(&nfun, p + 4, 4);
   memcpy(&nconst, p + 8, 4);
   memcpy(&nrec, p + 12, 4);
-  if (count != NULL) *count += nrec;
+  if (count != NULL) {
+    count->records += nrec;
+    count->functions += nfun;
+  }
   fun = p + 16;
   rec = fun + 24 * nfun + 8 * nconst;
   for (uint32_t f = 0; f < nfun; f++) {
@@ -443,11 +555,7 @@ static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
     memcpy(&addr, fun + 24 * f, 8);
     memcpy(&stack_size, fun + 24 * f + 8, 8);
     memcpy(&nrecords, fun + 24 * f + 16, 8);
-    struct camll_layout *layout = NULL;
-    if (count == NULL) {
-      layout = calloc(1, sizeof(struct camll_layout));
-      if (layout == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
-    }
+    uint32_t layout = count == NULL ? camll_layouts_next++ : 0;
     for (uint64_t r = 0; r < nrecords; r++) {
       uint32_t offset;
       uint16_t nlocs, nlive;
@@ -457,6 +565,9 @@ static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
         camll_add_frame(addr + offset, stack_size, layout,
                         (const struct camll_stackmap_location *)(rec + 16),
                         nlocs);
+      else
+        count->words += camll_record_words(
+          (const struct camll_stackmap_location *)(rec + 16), nlocs);
       rec += 16 + 12 * nlocs;
       if ((uintptr_t)rec % 8 != 0) rec += 4;
       memcpy(&nlive, rec + 2, 2);
@@ -469,16 +580,24 @@ static const uint8_t *camll_parse_stackmap(const uint8_t *p, uintptr_t *count)
 
 static void camll_init_frames(void)
 {
-  uintptr_t n = 0, size = 16;
+  struct camll_stackmap_count n = {0, 0, 0};
+  uintptr_t size = 16;
   const uint8_t *p;
   for (p = __start_camll_stackmaps; p < __stop_camll_stackmaps;)
     p = camll_parse_stackmap(p, &n);
-  while (size < 2 * n) size *= 2;
-  camll_frames = calloc(size, sizeof(struct camll_frame));
-  if (camll_frames == NULL) caml_fatal_error("llvm_of_ocaml: out of memory");
+  while (size < 2 * n.records) size *= 2;
+  camll_frames = mmap(NULL, size * sizeof(struct camll_frame),
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+  if (camll_frames == MAP_FAILED) camll_frames = NULL;
+  camll_layouts = calloc(n.functions + 1, sizeof(struct camll_layout));
+  camll_frame_ofs = malloc(sizeof(int32_t) * (n.words + 2));
+  if (camll_frames == NULL || camll_layouts == NULL || camll_frame_ofs == NULL)
+    caml_fatal_error("llvm_of_ocaml: out of memory");
   camll_frames_mask = size - 1;
   for (p = __start_camll_stackmaps; p < __stop_camll_stackmaps;)
     p = camll_parse_stackmap(p, NULL);
+  camll_flush_frames();
 }
 
 /****************************************************************/
@@ -510,29 +629,30 @@ static int camll_debug_stack = -1;
 static void camll_scan_frame(scanning_action action, void *fdata, char *sp,
                              struct camll_frame *f)
 {
+  int32_t *ofs = camll_ofs(f);
   if (CAMLL_UNLIKELY(camll_debug_stack < 0))
     camll_debug_stack =
       getenv("CAMLL_DEBUG_STACK") != NULL ? atoi(getenv("CAMLL_DEBUG_STACK")) : 0;
   if (CAMLL_UNLIKELY(camll_debug_stack))
     for (int i = 0; i < f->nslots; i++) {
-      value v = *(value *)(sp + f->ofs[i]);
+      value v = *(value *)(sp + ofs[i]);
       if (Is_block(v) && v != 0 && (v & 7) == 0 && Is_young(v)
           && Wosize_val(v) > Max_young_wosize)
         fprintf(stderr, "BAD ROOT %lx at sp %p+%d ra %p\n", (unsigned long)v, sp,
-                f->ofs[i], (void *)f->ra);
+                ofs[i], (void *)f->ra);
     }
   if (CAMLL_UNLIKELY(f->nderived > 0)) {
     intnat delta[f->nderived];
-    int32_t *d = f->ofs + f->nslots;
+    int32_t *d = ofs + f->nslots;
     for (int i = 0; i < f->nderived; i++)
       delta[i] = *(value *)(sp + d[2 * i + 1]) - *(value *)(sp + d[2 * i]);
     for (int i = 0; i < f->nslots; i++)
-      camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
+      camll_scan_slot(action, fdata, (value *)(sp + ofs[i]));
     for (int i = 0; i < f->nderived; i++)
       *(value *)(sp + d[2 * i + 1]) = *(value *)(sp + d[2 * i]) + delta[i];
   } else
     for (int i = 0; i < f->nslots; i++)
-      camll_scan_slot(action, fdata, (value *)(sp + f->ofs[i]));
+      camll_scan_slot(action, fdata, (value *)(sp + ofs[i]));
 }
 
 #ifdef CAMLL_PORTABLE
@@ -553,7 +673,7 @@ struct camll_unwind {
 static void camll_learn(struct camll_frame *f, char *sp, char *caller_sp,
                         uintptr_t pc)
 {
-  struct camll_layout *l = f->layout;
+  struct camll_layout *l = camll_layout(f);
   if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 0) return;
   if (caller_sp <= sp) {
     __atomic_store_n(&l->state, -1, __ATOMIC_RELEASE);
@@ -634,11 +754,11 @@ static int camll_fast_walk(scanning_action action, void *fdata, char *sp,
     while (sp != NULL) {
       struct camll_frame *f = camll_find_frame(pc);
       if (f == NULL) break;
-      if (__atomic_load_n(&f->layout->state, __ATOMIC_ACQUIRE) != 1)
+      if (__atomic_load_n(&camll_layout(f)->state, __ATOMIC_ACQUIRE) != 1)
         return 0;
       if (action != NULL) camll_scan_frame(action, fdata, sp, f);
-      pc = *(uintptr_t *)(sp + f->layout->return_address);
-      sp = sp + f->layout->caller_sp;
+      pc = *(uintptr_t *)(sp + camll_layout(f)->return_address);
+      sp = sp + camll_layout(f)->caller_sp;
     }
     if (links == NULL) return 1;
     sp = links->sp;
@@ -842,8 +962,8 @@ static void camll_scan_frames(scanning_action action, void *fdata, char *sp,
         if (f != NULL) {
           fprintf(stderr, " size %u slots", f->stack_size);
           for (int i = 0; i < f->nslots; i++)
-            fprintf(stderr, " %d:%lx", f->ofs[i],
-                    (unsigned long)*(value *)(sp + f->ofs[i]));
+            fprintf(stderr, " %d:%lx", camll_ofs(f)[i],
+                    (unsigned long)*(value *)(sp + camll_ofs(f)[i]));
           fprintf(stderr, " derived %d", f->nderived);
         }
         fprintf(stderr, "\n");
@@ -3129,7 +3249,7 @@ static _Unwind_Reason_Code camll_callstack_frame(struct _Unwind_Context *ctx,
 {
   struct camll_callstack *c = data;
   struct camll_frame *f = camll_find_frame(_Unwind_GetIP(ctx));
-  for (const struct camll_location *l = f == NULL ? NULL : f->loc; l != NULL;
+  for (const struct camll_location *l = f == NULL ? NULL : camll_frame_loc(f); l != NULL;
        l = l->next) {
     if (c->n >= c->max) return _URC_END_OF_STACK;
     if (c->buf != NULL) c->buf[c->n] = (backtrace_slot)l;
@@ -3159,7 +3279,7 @@ static size_t camll_callstack(struct camll_fiber *fb, size_t max,
         struct camll_frame *f =
           camll_find_frame(*(uintptr_t *)(sp - sizeof(void *)));
         if (f == NULL) break;
-        for (const struct camll_location *l = f->loc; l != NULL; l = l->next) {
+        for (const struct camll_location *l = camll_frame_loc(f); l != NULL; l = l->next) {
           if (n >= max) return n;
           if (buf != NULL) buf[n] = (backtrace_slot)l;
           n++;
