@@ -16,7 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
 (* The primitives *)
 
 open! Stdlib
@@ -33,7 +32,11 @@ type arg =
 
 let prim_arg ctx a =
   match a with
-  | Pv x -> { typ = Typing.var_type ctx.p.types x; get = (fun r -> as_repr ctx r x); const = None }
+  | Pv x ->
+      { typ = Typing.var_type ctx.p.types x
+      ; get = (fun r -> as_repr ctx r x)
+      ; const = None
+      }
   | Pc c ->
       { typ = Typing.constant_type c
       ; get = (fun r -> Ll_data.constant_repr ctx.p.out c r)
@@ -58,7 +61,11 @@ let declare_prim ctx name n =
   (match String.Hashtbl.find_opt ctx.p.primitives name with
   | Some n' when n <> n' ->
       failwith
-        (Printf.sprintf "llvm_of_ocaml: primitive %s called with %d and %d arguments" name n n')
+        (Printf.sprintf
+           "llvm_of_ocaml: primitive %s called with %d and %d arguments"
+           name
+           n
+           n')
   | _ -> String.Hashtbl.replace ctx.p.primitives name n);
   if n <= 5
   then Ll_data.declare_c ctx.p.out name n
@@ -77,8 +84,13 @@ let ccall ctx traps name args =
   then declare_prim ctx name n;
   let r =
     if n <= 5
-    then c_call ctx ~gc:true (Printf.sprintf "camll_ccall%d" n) (("ptr", "@" ^ name) :: vals args)
-    else (
+    then
+      c_call
+        ctx
+        ~gc:true
+        (Printf.sprintf "camll_ccall%d" n)
+        (("ptr", "@" ^ name) :: vals args)
+    else
       let a = alloca ctx.b (Printf.sprintf "[%d x ptr addrspace(1)]" n) in
       List.iteri args ~f:(fun i v ->
           emitf
@@ -86,7 +98,11 @@ let ccall ctx traps name args =
             "store ptr addrspace(1) %s, ptr %s"
             v
             (ins ctx.b "getelementptr ptr addrspace(1), ptr %s, iW %d" a i));
-      c_call ctx ~gc:true "camll_ccallv" [ "ptr", "@" ^ name; "ptr", a; "i32", string_of_int n ])
+      c_call
+        ctx
+        ~gc:true
+        "camll_ccallv"
+        [ "ptr", "@" ^ name; "ptr", a; "i32", string_of_int n ]
   in
   check_exn ctx traps r;
   r
@@ -119,7 +135,12 @@ let bound_check ctx traps i len =
 let string_length ctx s =
   let ws = wosize ctx.b s in
   let last = ins ctx.b "sub iW %s, 1" (ins ctx.b "mul iW %s, %d" ws (word_size ())) in
-  let byte = ins ctx.b "load i8, ptr addrspace(1) %s" (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, iW %s" s last) in
+  let byte =
+    ins
+      ctx.b
+      "load i8, ptr addrspace(1) %s"
+      (ins ctx.b "getelementptr i8, ptr addrspace(1) %s, iW %s" s last)
+  in
   ins ctx.b "sub iW %s, %s" last (ins ctx.b "zext i8 %s to iW" byte)
 
 (* An access of [width] bytes at [i] (untagged) *)
@@ -165,7 +186,13 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
       Some (a.get r)
   in
   (* struct caml_ba_array: data, num_dims, flags, proxy, dim[] *)
-  let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d" v (word_size () * (1 + i)) in
+  let field i =
+    ins
+      b
+      "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d"
+      v
+      (word_size () * (1 + i))
+  in
   let data = ins b "load ptr, ptr addrspace(1) %s, %s" (field 0) tbaa_bigarray in
   let ok =
     ref
@@ -179,17 +206,23 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
   let dim d = ins b "load iW, ptr addrspace(1) %s, %s" (field (4 + d)) tbaa_bigarray in
   let ofs =
     let order = List.init ~len:dims ~f:(fun d -> d) in
-    let order = if Poly.equal ba.layout Optimization_hint.Bigarray.C then order else List.rev order in
+    let order =
+      if Poly.equal ba.layout Optimization_hint.Bigarray.C then order else List.rev order
+    in
     List.fold_left order ~init:"0" ~f:(fun acc d ->
         let i = List.nth idx d in
         let i =
-          if Poly.equal ba.layout Optimization_hint.Bigarray.C then i else ins b "sub iW %s, 1" i
+          if Poly.equal ba.layout Optimization_hint.Bigarray.C
+          then i
+          else ins b "sub iW %s, 1" i
         in
         let dd = dim d in
         ok := ins b "and i1 %s, %s" !ok (ins b "icmp ult iW %s, %s" i dd);
         ins b "add iW %s, %s" (ins b "mul iW %s, %s" acc dd) i)
   in
-  let fast = fresh_label b "B" and slow = fresh_label b "B" and join = fresh_label b "B" in
+  let fast = fresh_label b "B"
+  and slow = fresh_label b "B"
+  and join = fresh_label b "B" in
   emitf b "br i1 %s, label %%%s, label %%%s, %s" !ok fast slow likely;
   switch_to b fast;
   let addr = ins b "getelementptr %s, ptr %s, iW %s" t data ofs in
@@ -200,9 +233,10 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
       match conv with
       | `Same -> x
       | `Fext -> ins b "fpext float %s to double" x
-      | `Sint -> tag_int b (if String.equal t "iW" then x else ins b "sext %s %s to iW" t x)
+      | `Sint ->
+          tag_int b (if String.equal t "iW" then x else ins b "sext %s %s to iW" t x)
       | `Uint -> tag_int b (ins b "zext %s %s to iW" t x)
-    else (
+    else
       let x = Option.get stored in
       let x =
         match conv with
@@ -213,7 +247,7 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
             if String.equal t "iW" then u else ins b "trunc iW %s to %s" u t
       in
       emitf b "store %s %s, ptr %s" t x addr;
-      val_unit)
+      val_unit
   in
   let fast_label = current_label b in
   emitf b "br label %%%s" join;
@@ -225,7 +259,14 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
   switch_to b join;
   let rr = if get then r else Val in
   ( rr
-  , ins b "phi %s [ %s, %%%s ], [ %s, %%%s ]" (lltype rr) fast_result fast_label slow_result slow_label )
+  , ins
+      b
+      "phi %s [ %s, %%%s ], [ %s, %%%s ]"
+      (lltype rr)
+      fast_result
+      fast_label
+      slow_result
+      slow_label )
 
 (* The effect handlers of the runtime of llvm_of_ocaml (fiber.c is
    replaced) *)
@@ -241,7 +282,11 @@ let nogc_primitives =
       StringSet.add p s)
 
 let float_binops =
-  [ "caml_add_float", "fadd"; "caml_sub_float", "fsub"; "caml_mul_float", "fmul"; "caml_div_float", "fdiv" ]
+  [ "caml_add_float", "fadd"
+  ; "caml_sub_float", "fsub"
+  ; "caml_mul_float", "fmul"
+  ; "caml_div_float", "fdiv"
+  ]
 
 let float_comparisons =
   [ "caml_eq_float", "oeq"
@@ -308,9 +353,11 @@ let resize b ~signed ~from ~into v =
   then ins b "trunc i%d %s to i%d" from v into
   else ins b "%s i%d %s to i%d" (if signed then "sext" else "zext") from v into
 
-let assoc k l = List.find_map l ~f:(fun (k', v) -> if String.equal k k' then Some v else None)
+let assoc k l =
+  List.find_map l ~f:(fun (k', v) -> if String.equal k k' then Some v else None)
 
-let int_binops = [ "add", "add"; "sub", "sub"; "mul", "mul"; "and", "and"; "or", "or"; "xor", "xor" ]
+let int_binops =
+  [ "add", "add"; "sub", "sub"; "mul", "mul"; "and", "and"; "or", "or"; "xor", "xor" ]
 
 let comparison_operator name =
   match name with
@@ -354,7 +401,11 @@ let compare_numbers ctx r a b =
       let eb = i (ins ctx.b "fcmp oeq double %s, %s" b b) in
       tag_int
         ctx.b
-        (ins ctx.b "sub iW %s, %s" (ins ctx.b "add iW %s, %s" (ins ctx.b "sub iW %s, %s" gt lt) ea) eb)
+        (ins
+           ctx.b
+           "sub iW %s, %s"
+           (ins ctx.b "add iW %s, %s" (ins ctx.b "sub iW %s, %s" gt lt) ea)
+           eb)
   | _ ->
       let t = lltype r in
       let gt = ins ctx.b "zext i1 %s to iW" (ins ctx.b "icmp sgt %s %s, %s" t a b) in
@@ -378,7 +429,9 @@ let number_of_typ (t : Typing.typ) =
 let primitive ctx traps name (args : arg list) : repr * string =
   let n = List.length args in
   let arg r i = (List.nth args i).get r in
-  let lookup l = List.find_map l ~f:(fun (n, op) -> if String.equal n name then Some op else None) in
+  let lookup l =
+    List.find_map l ~f:(fun (n, op) -> if String.equal n name then Some op else None)
+  in
   let b = ctx.b in
   let int_op f =
     let a = arg Tag 0 in
@@ -388,9 +441,16 @@ let primitive ctx traps name (args : arg list) : repr * string =
   let boxed_int_op =
     List.find_map boxed_ints ~f:(fun (t, r) ->
         let p = "caml_" ^ t ^ "_" in
-        if String.length name > String.length p
-           && String.equal (String.sub name ~pos:0 ~len:(String.length p)) p
-        then Some (r, String.sub name ~pos:(String.length p) ~len:(String.length name - String.length p))
+        if
+          String.length name > String.length p
+          && String.equal (String.sub name ~pos:0 ~len:(String.length p)) p
+        then
+          Some
+            ( r
+            , String.sub
+                name
+                ~pos:(String.length p)
+                ~len:(String.length name - String.length p) )
         else None)
   in
   match lookup float_binops, lookup float_comparisons, lookup float_functions with
@@ -428,9 +488,17 @@ let primitive ctx traps name (args : arg list) : repr * string =
               b
               (match r with
               | Dbl -> ins b "fcmp %s double %s, %s" (fcmp_op op) (arg r 0) (arg r 1)
-              | _ -> ins b "icmp %s %s %s, %s" (icmp_op op) (lltype r) (arg r 0) (arg r 1)) )
+              | _ -> ins b "icmp %s %s %s, %s" (icmp_op op) (lltype r) (arg r 0) (arg r 1))
+          )
       | None, Some (r, op) when n = 2 && Option.is_some (assoc op int_binops) ->
-          r, ins b "%s %s %s, %s" (Option.get (assoc op int_binops)) (lltype r) (arg r 0) (arg r 1)
+          ( r
+          , ins
+              b
+              "%s %s %s, %s"
+              (Option.get (assoc op int_binops))
+              (lltype r)
+              (arg r 0)
+              (arg r 1) )
       | None, Some (r, (("div" | "mod") as op)) when n = 2 ->
           let x = arg r 0 and y = arg r 1 in
           let t = lltype r in
@@ -460,16 +528,30 @@ let primitive ctx traps name (args : arg list) : repr * string =
           let i = arg r 0 in
           Tag, tag_int b (resize b ~signed:true ~from:(bits r) ~into:(bits Tag) i)
       | None, Some (r, "of_float") when n = 1 ->
-          r, ins b "freeze %s %s" (lltype r) (ins b "fptosi double %s to %s" (arg Dbl 0) (lltype r))
-      | None, Some (r, "to_float") when n = 1 -> Dbl, ins b "sitofp %s %s to double" (lltype r) (arg r 0)
-      | None, Some (r, "compare") when n = 2 -> Tag, compare_numbers ctx r (arg r 0) (arg r 1)
+          ( r
+          , ins
+              b
+              "freeze %s %s"
+              (lltype r)
+              (ins b "fptosi double %s to %s" (arg Dbl 0) (lltype r)) )
+      | None, Some (r, "to_float") when n = 1 ->
+          Dbl, ins b "sitofp %s %s to double" (lltype r) (arg r 0)
+      | None, Some (r, "compare") when n = 2 ->
+          Tag, compare_numbers ctx r (arg r 0) (arg r 1)
       | None, Some (r, conv)
         when n = 1
              && String.length conv > 3
-             && Option.is_some (assoc (String.sub conv ~pos:3 ~len:(String.length conv - 3)) boxed_ints)
-        -> (
-          let other = Option.get (assoc (String.sub conv ~pos:3 ~len:(String.length conv - 3)) boxed_ints) in
-          let cv from into v = resize b ~signed:true ~from:(bits from) ~into:(bits into) v in
+             && Option.is_some
+                  (assoc
+                     (String.sub conv ~pos:3 ~len:(String.length conv - 3))
+                     boxed_ints) -> (
+          let other =
+            Option.get
+              (assoc (String.sub conv ~pos:3 ~len:(String.length conv - 3)) boxed_ints)
+          in
+          let cv from into v =
+            resize b ~signed:true ~from:(bits from) ~into:(bits into) v
+          in
           match String.sub conv ~pos:0 ~len:3 with
           | "of_" -> r, cv other r (arg other 0)
           | "to_" -> other, cv r other (arg r 0)
@@ -477,13 +559,19 @@ let primitive ctx traps name (args : arg list) : repr * string =
       | None, Some (r, "bswap") when n = 1 ->
           let t = lltype r in
           r, ins b "call %s @llvm.bswap.%s(%s %s)" t t t (arg r 0)
-      | None, Some (I64, "bits_of_float") when n = 1 -> I64, ins b "bitcast double %s to i64" (arg Dbl 0)
-      | None, Some (I64, "float_of_bits") when n = 1 -> Dbl, ins b "bitcast i64 %s to double" (arg I64 0)
+      | None, Some (I64, "bits_of_float") when n = 1 ->
+          I64, ins b "bitcast double %s to i64" (arg Dbl 0)
+      | None, Some (I64, "float_of_bits") when n = 1 ->
+          Dbl, ins b "bitcast i64 %s to double" (arg I64 0)
       | _ -> (
           match name, n with
           | "caml_bswap16", 1 ->
               let i = ins b "trunc iW %s to i16" (untag b (arg Tag 0)) in
-              Tag, tag_int b (ins b "zext i16 %s to iW" (ins b "call i16 @llvm.bswap.i16(i16 %s)" i))
+              ( Tag
+              , tag_int
+                  b
+                  (ins b "zext i16 %s to iW" (ins b "call i16 @llvm.bswap.i16(i16 %s)" i))
+              )
           | "caml_neg_float", 1 -> Dbl, ins b "fneg double %s" (arg Dbl 0)
           | "caml_gc_minor_words", 1 ->
               (* The unboxed version of the native runtime *)
@@ -492,28 +580,49 @@ let primitive ctx traps name (args : arg list) : repr * string =
                 "caml_gc_minor_words_unboxed"
                 "declare double @caml_gc_minor_words_unboxed()";
               Dbl, ins b "call double @caml_gc_minor_words_unboxed() %s" leaf
-          | "caml_float_of_int", 1 -> Dbl, ins b "sitofp iW %s to double" (untag b (arg Tag 0))
+          | "caml_float_of_int", 1 ->
+              Dbl, ins b "sitofp iW %s to double" (untag b (arg Tag 0))
           | "caml_int_of_float", 1 ->
-              Tag, tag_int b (ins b "freeze iW %s" (ins b "fptosi double %s to iW" (arg Dbl 0)))
-          | "caml_float_compare", 2 -> Tag, compare_numbers ctx Dbl (arg Dbl 0) (arg Dbl 1)
+              ( Tag
+              , tag_int
+                  b
+                  (ins b "freeze iW %s" (ins b "fptosi double %s to iW" (arg Dbl 0))) )
+          | "caml_float_compare", 2 ->
+              Tag, compare_numbers ctx Dbl (arg Dbl 0) (arg Dbl 1)
           | "caml_floatarray_unsafe_get", 2 ->
               let a = arg Val 0 in
               let i = untag b (arg Tag 1) in
-              Dbl, ins b "load double, ptr addrspace(1) %s" (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i)
+              ( Dbl
+              , ins
+                  b
+                  "load double, ptr addrspace(1) %s"
+                  (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i) )
           | "caml_floatarray_unsafe_set", 3 ->
               let a = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let d = arg Dbl 2 in
-              emitf b "store double %s, ptr addrspace(1) %s" d (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i);
+              emitf
+                b
+                "store double %s, ptr addrspace(1) %s"
+                d
+                (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i);
               Val, val_unit
-          | ("caml_string_get32" | "caml_bytes_get32" | "caml_string_get64" | "caml_bytes_get64"), 2
-            ->
+          | ( ( "caml_string_get32"
+              | "caml_bytes_get32"
+              | "caml_string_get64"
+              | "caml_bytes_get64" )
+            , 2 ) ->
               let w = if Char.equal name.[String.length name - 1] '2' then 4 else 8 in
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
               bytes_access_check ctx traps s i w;
               let r = if w = 4 then I32 else I64 in
-              r, ins b "load %s, ptr addrspace(1) %s, align 1" (lltype r) (byte_addr ctx s i)
+              ( r
+              , ins
+                  b
+                  "load %s, ptr addrspace(1) %s, align 1"
+                  (lltype r)
+                  (byte_addr ctx s i) )
           | ("caml_bytes_set32" | "caml_bytes_set64"), 3 ->
               let w = if Char.equal name.[String.length name - 1] '2' then 4 else 8 in
               let r = if w = 4 then I32 else I64 in
@@ -521,13 +630,20 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let i = untag b (arg Tag 1) in
               let v = arg r 2 in
               bytes_access_check ctx traps s i w;
-              emitf b "store %s %s, ptr addrspace(1) %s, align 1" (lltype r) v (byte_addr ctx s i);
+              emitf
+                b
+                "store %s %s, ptr addrspace(1) %s, align 1"
+                (lltype r)
+                v
+                (byte_addr ctx s i);
               Val, val_unit
           | ("caml_string_get16" | "caml_bytes_get16"), 2 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
               bytes_access_check ctx traps s i 2;
-              let v = ins b "load i16, ptr addrspace(1) %s, align 1" (byte_addr ctx s i) in
+              let v =
+                ins b "load i16, ptr addrspace(1) %s, align 1" (byte_addr ctx s i)
+              in
               Tag, tag_int b (ins b "zext i16 %s to iW" v)
           | "caml_bytes_set16", 3 ->
               let s = arg Val 0 in
@@ -544,18 +660,38 @@ let primitive ctx traps name (args : arg list) : repr * string =
               | "caml_ba_set_3" )
             , _ )
             when Option.is_some (Typing.specialized_bigarray (List.hd args).typ) ->
-              bigarray_access ctx traps name args
+              bigarray_access
+                ctx
+                traps
+                name
+                args
                 (Option.get (Typing.specialized_bigarray (List.hd args).typ))
           | ("caml_ba_dim_1" | "caml_ba_dim_2" | "caml_ba_dim_3"), 1 ->
               let d = Char.code name.[String.length name - 1] - Char.code '1' in
               let v = arg Val 0 in
-              let field i = ins b "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d" v (word_size () * (1 + i)) in
+              let field i =
+                ins
+                  b
+                  "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d"
+                  v
+                  (word_size () * (1 + i))
+              in
               let nd = ins b "load iW, ptr addrspace(1) %s, %s" (field 1) tbaa_bigarray in
-              let fast = fresh_label b "B" and slow = fresh_label b "B" and join = fresh_label b "B" in
-              emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp sgt iW %s, %d" nd d) fast slow likely;
+              let fast = fresh_label b "B"
+              and slow = fresh_label b "B"
+              and join = fresh_label b "B" in
+              emitf
+                b
+                "br i1 %s, label %%%s, label %%%s, %s"
+                (ins b "icmp sgt iW %s, %d" nd d)
+                fast
+                slow
+                likely;
               switch_to b fast;
               let x =
-                tag_int b (ins b "load iW, ptr addrspace(1) %s, %s" (field (4 + d)) tbaa_bigarray)
+                tag_int
+                  b
+                  (ins b "load iW, ptr addrspace(1) %s, %s" (field (4 + d)) tbaa_bigarray)
               in
               let fl = current_label b in
               emitf b "br label %%%s" join;
@@ -567,29 +703,46 @@ let primitive ctx traps name (args : arg list) : repr * string =
               Tag, ins b "phi iW [ %s, %%%s ], [ %s, %%%s ]" x fl y sl
           | "%identity", 1 -> Val, arg Val 0
           | ("caml_bytes_of_string" | "caml_string_of_bytes"), 1 -> Val, arg Val 0
-          | "%int_add", 2 -> int_op (fun a c -> ins b "sub iW %s, 1" (ins b "add iW %s, %s" a c))
-          | "%int_sub", 2 -> int_op (fun a c -> ins b "add iW %s, 1" (ins b "sub iW %s, %s" a c))
+          | "%int_add", 2 ->
+              int_op (fun a c -> ins b "sub iW %s, 1" (ins b "add iW %s, %s" a c))
+          | "%int_sub", 2 ->
+              int_op (fun a c -> ins b "add iW %s, 1" (ins b "sub iW %s, %s" a c))
           | ("%int_mul" | "%direct_int_mul"), 2 ->
               int_op (fun a c ->
-                  ins b "add iW %s, 1" (ins b "mul iW %s, %s" (ins b "sub iW %s, 1" a) (untag b c)))
+                  ins
+                    b
+                    "add iW %s, 1"
+                    (ins b "mul iW %s, %s" (ins b "sub iW %s, 1" a) (untag b c)))
           | "%int_neg", 1 -> int_op (fun a _ -> ins b "sub iW 2, %s" a)
           | "%int_and", 2 -> int_op (fun a c -> ins b "and iW %s, %s" a c)
           | "%int_or", 2 -> int_op (fun a c -> ins b "or iW %s, %s" a c)
-          | "%int_xor", 2 -> int_op (fun a c -> ins b "or iW %s, 1" (ins b "xor iW %s, %s" a c))
+          | "%int_xor", 2 ->
+              int_op (fun a c -> ins b "or iW %s, 1" (ins b "xor iW %s, %s" a c))
           | "%int_lsl", 2 ->
               int_op (fun a c ->
-                  ins b "add iW %s, 1" (ins b "shl iW %s, %s" (ins b "sub iW %s, 1" a) (shift_count ctx Tag c)))
+                  ins
+                    b
+                    "add iW %s, 1"
+                    (ins
+                       b
+                       "shl iW %s, %s"
+                       (ins b "sub iW %s, 1" a)
+                       (shift_count ctx Tag c)))
           | "%int_lsr", 2 ->
-              int_op (fun a c -> ins b "or iW %s, 1" (ins b "lshr iW %s, %s" a (shift_count ctx Tag c)))
+              int_op (fun a c ->
+                  ins b "or iW %s, 1" (ins b "lshr iW %s, %s" a (shift_count ctx Tag c)))
           | "%int_asr", 2 ->
-              int_op (fun a c -> ins b "or iW %s, 1" (ins b "ashr iW %s, %s" a (shift_count ctx Tag c)))
+              int_op (fun a c ->
+                  ins b "or iW %s, 1" (ins b "ashr iW %s, %s" a (shift_count ctx Tag c)))
           | ("%direct_int_div" | "%direct_int_mod" | "%int_div" | "%int_mod"), 2 ->
               let a = arg Tag 0 and c = arg Tag 1 in
               if String.length name > 5 && Char.equal name.[1] 'i'
               then guard ctx traps (ins b "icmp eq iW %s, 1" c) "camll_raise_zero_divide";
               (* The quotient is representable: the arguments have one bit
                  less than iW *)
-              let op = if Char.equal name.[String.length name - 1] 'v' then "sdiv" else "srem" in
+              let op =
+                if Char.equal name.[String.length name - 1] 'v' then "sdiv" else "srem"
+              in
               Tag, tag_int b (ins b "%s iW %s, %s" op (untag b a) (untag b c))
           | "caml_int_compare", 2 -> Tag, compare_numbers ctx Tag (arg Tag 0) (arg Tag 1)
           | "%direct_obj_tag", 1 -> Tag, tag_int b (tag b (arg Val 0))
@@ -598,7 +751,13 @@ let primitive ctx traps name (args : arg list) : repr * string =
           | ("caml_string_unsafe_get" | "caml_bytes_unsafe_get"), 2 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
-              Tag, tag_int b (ins b "zext i8 %s to iW" (ins b "load i8, ptr addrspace(1) %s" (byte_addr ctx s i)))
+              ( Tag
+              , tag_int
+                  b
+                  (ins
+                     b
+                     "zext i8 %s to iW"
+                     (ins b "load i8, ptr addrspace(1) %s" (byte_addr ctx s i))) )
           | ("caml_string_unsafe_set" | "caml_bytes_unsafe_set"), 3 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
@@ -609,7 +768,13 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
               bound_check ctx traps i (string_length ctx s);
-              Tag, tag_int b (ins b "zext i8 %s to iW" (ins b "load i8, ptr addrspace(1) %s" (byte_addr ctx s i)))
+              ( Tag
+              , tag_int
+                  b
+                  (ins
+                     b
+                     "zext i8 %s to iW"
+                     (ins b "load i8, ptr addrspace(1) %s" (byte_addr ctx s i))) )
           | ("caml_string_set" | "caml_bytes_set"), 3 ->
               let s = arg Val 0 in
               let i = untag b (arg Tag 1) in
@@ -632,15 +797,27 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let a = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let isf = ins b "icmp eq iW %s, %d" (tag b a) Obj.double_array_tag in
-              let lf = fresh_label b "F" and lv = fresh_label b "V" and j = fresh_label b "J" in
+              let lf = fresh_label b "F"
+              and lv = fresh_label b "V"
+              and j = fresh_label b "J" in
               emitf b "br i1 %s, label %%%s, label %%%s" isf lf lv;
               switch_to b lf;
-              let d = ins b "load double, ptr addrspace(1) %s" (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i) in
+              let d =
+                ins
+                  b
+                  "load double, ptr addrspace(1) %s"
+                  (ins b "getelementptr double, ptr addrspace(1) %s, iW %s" a i)
+              in
               let boxed = box_double ctx d in
               let lf' = current_label b in
               emitf b "br label %%%s" j;
               switch_to b lv;
-              let v = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i) in
+              let v =
+                ins
+                  b
+                  "load ptr addrspace(1), ptr addrspace(1) %s"
+                  (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i)
+              in
               emitf b "br label %%%s" j;
               switch_to b j;
               Val, ins b "phi ptr addrspace(1) [ %s, %%%s ], [ %s, %%%s ]" boxed lf' v lv
@@ -648,12 +825,24 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let a = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let v = arg Val 2 in
-              emitf b "call void @camll_modify_field(ptr addrspace(1) %s, ptr addrspace(1) %s) %s" (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i) v leaf;
+              emitf
+                b
+                "call void @camll_modify_field(ptr addrspace(1) %s, ptr addrspace(1) %s) \
+                 %s"
+                (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i)
+                v
+                leaf;
               Val, val_unit
-          | "caml_string_concat", 2 -> Val, c_call ctx ~gc:true "camll_string_concat" (vals [ arg Val 0; arg Val 1 ])
-          | "caml_format_int", 2 -> Val, checked ctx traps ~gc:true "camll_format_int" [ arg Val 0; arg Val 1 ]
-          | "caml_create_bytes", 1 -> Val, checked ctx traps ~gc:true "camll_create_bytes" [ arg Val 0 ]
-          | "caml_int_of_string", 1 -> Val, checked ctx traps ~gc:true "camll_int_of_string" [ arg Val 0 ]
+          | "caml_string_concat", 2 ->
+              ( Val
+              , c_call ctx ~gc:true "camll_string_concat" (vals [ arg Val 0; arg Val 1 ])
+              )
+          | "caml_format_int", 2 ->
+              Val, checked ctx traps ~gc:true "camll_format_int" [ arg Val 0; arg Val 1 ]
+          | "caml_create_bytes", 1 ->
+              Val, checked ctx traps ~gc:true "camll_create_bytes" [ arg Val 0 ]
+          | "caml_int_of_string", 1 ->
+              Val, checked ctx traps ~gc:true "camll_int_of_string" [ arg Val 0 ]
           | ( ( "caml_compare"
               | "caml_equal"
               | "caml_notequal"
@@ -662,7 +851,13 @@ let primitive ctx traps name (args : arg list) : repr * string =
               | "caml_greaterthan"
               | "caml_greaterequal" )
             , 2 ) ->
-              Val, checked ctx traps ~gc:true ("camll_" ^ String.sub name ~pos:5 ~len:(String.length name - 5)) [ arg Val 0; arg Val 1 ]
+              ( Val
+              , checked
+                  ctx
+                  traps
+                  ~gc:true
+                  ("camll_" ^ String.sub name ~pos:5 ~len:(String.length name - 5))
+                  [ arg Val 0; arg Val 1 ] )
           | "caml_register_global", _ -> Val, val_unit
           | "caml_register_global_predef", _ -> Val, val_unit
           | "caml_get_global_predef", 1 ->
@@ -684,9 +879,15 @@ let primitive ctx traps name (args : arg list) : repr * string =
               let v = arg Val 0 in
               let i = untag b (arg Tag 1) in
               let gd = ins b "load ptr addrspace(1), ptr @caml_global_data" in
-              emitf b "call void @caml_modify(ptr addrspace(1) %s, ptr addrspace(1) %s) %s" (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" gd i) v leaf;
+              emitf
+                b
+                "call void @caml_modify(ptr addrspace(1) %s, ptr addrspace(1) %s) %s"
+                (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" gd i)
+                v
+                leaf;
               Val, val_unit
-          | "caml_get_global_data", 0 -> Val, ins b "load ptr addrspace(1), ptr @caml_global_data"
+          | "caml_get_global_data", 0 ->
+              Val, ins b "load ptr addrspace(1), ptr @caml_global_data"
           | "caml_oo_cache_id", 0 -> Val, c_call ctx ~gc:false "camll_oo_cache_id" []
           | "caml_get_cached_method", 3 ->
               (* The cache (a word, whose address tagged is [cache_id]) holds
@@ -702,15 +903,35 @@ let primitive ctx traps name (args : arg list) : repr * string =
                   (ins b "load atomic iW, ptr %s monotonic, align %d" cp (word_size ()))
                   (ins b "load iW, ptr addrspace(1) %s" (field_addr b meths 1))
               in
-              let at i = ins b "getelementptr i8, ptr addrspace(1) %s, iW %s" (field_addr b meths i) ofs in
+              let at i =
+                ins
+                  b
+                  "getelementptr i8, ptr addrspace(1) %s, iW %s"
+                  (field_addr b meths i)
+                  ofs
+              in
               let t = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (at 3) in
-              let hit = fresh_label b "M" and miss = fresh_label b "M" and join = fresh_label b "M" in
-              emitf b "br i1 %s, label %%%s, label %%%s, %s" (ins b "icmp eq ptr addrspace(1) %s, %s" t tg) hit miss likely;
+              let hit = fresh_label b "M"
+              and miss = fresh_label b "M"
+              and join = fresh_label b "M" in
+              emitf
+                b
+                "br i1 %s, label %%%s, label %%%s, %s"
+                (ins b "icmp eq ptr addrspace(1) %s, %s" t tg)
+                hit
+                miss
+                likely;
               switch_to b hit;
               let m1 = ins b "load ptr addrspace(1), ptr addrspace(1) %s" (at 2) in
               emitf b "br label %%%s" join;
               switch_to b miss;
-              let m2 = c_call ctx ~gc:false "camll_get_cached_method" (vals [ obj; tg; arg Val 2 ]) in
+              let m2 =
+                c_call
+                  ctx
+                  ~gc:false
+                  "camll_get_cached_method"
+                  (vals [ obj; tg; arg Val 2 ])
+              in
               let ml = current_label b in
               emitf b "br label %%%s" join;
               switch_to b join;
@@ -718,18 +939,30 @@ let primitive ctx traps name (args : arg list) : repr * string =
           | ("%with_stack" | "%with_stack_bind"), _ ->
               failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name)
           | "caml_alloc_stack", 3 ->
-              Val, checked ctx traps ~gc:false "camll_alloc_stack" [ arg Val 0; arg Val 1; arg Val 2 ]
-          | "caml_alloc_dummy_function", 2 -> Val, ccall ctx traps "camll_alloc_dummy_function" [ arg Val 0; arg Val 1 ]
-          | "caml_ml_gc_ramp_up", 1 -> Val, ccall ctx traps "camll_ml_gc_ramp_up" [ arg Val 0 ]
-          | "caml_domain_spawn", 2 -> Val, ccall ctx traps "camll_domain_spawn" [ arg Val 0; arg Val 1 ]
+              ( Val
+              , checked
+                  ctx
+                  traps
+                  ~gc:false
+                  "camll_alloc_stack"
+                  [ arg Val 0; arg Val 1; arg Val 2 ] )
+          | "caml_alloc_dummy_function", 2 ->
+              Val, ccall ctx traps "camll_alloc_dummy_function" [ arg Val 0; arg Val 1 ]
+          | "caml_ml_gc_ramp_up", 1 ->
+              Val, ccall ctx traps "camll_ml_gc_ramp_up" [ arg Val 0 ]
+          | "caml_domain_spawn", 2 ->
+              Val, ccall ctx traps "camll_domain_spawn" [ arg Val 0; arg Val 1 ]
           | _ ->
               if String.length name > 0 && Char.equal name.[0] '%'
-              then failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name);
+              then
+                failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name);
               let vs = List.map args ~f:(fun a -> a.get Val) in
               if StringSet.mem name noraise_primitives && n <= 5
               then (
                 declare_prim ctx name n;
-                Val, c_call ctx ~gc:(not (StringSet.mem name nogc_primitives)) name (vals vs))
+                ( Val
+                , c_call ctx ~gc:(not (StringSet.mem name nogc_primitives)) name (vals vs)
+                ))
               else Val, ccall ctx traps name vs))
 
 let simple_prim ctx p args =
@@ -739,9 +972,14 @@ let simple_prim ctx p args =
   | Array_get _, [ a; i ] ->
       let a = a.get Val in
       let i = untag b (i.get Tag) in
-      Val, ins b "load ptr addrspace(1), ptr addrspace(1) %s" (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i)
+      ( Val
+      , ins
+          b
+          "load ptr addrspace(1), ptr addrspace(1) %s"
+          (ins b "getelementptr ptr addrspace(1), ptr addrspace(1) %s, iW %s" a i) )
   | Not, [ a ] -> Tag, bool_of_i1 b (ins b "icmp eq iW %s, 1" (a.get Tag))
-  | IsInt _, [ a ] -> Tag, bool_of_i1 b (ins b "icmp ne iW %s, 0" (ins b "and iW %s, 1" (a.get Tag)))
+  | IsInt _, [ a ] ->
+      Tag, bool_of_i1 b (ins b "icmp ne iW %s, 0" (ins b "and iW %s, 1" (a.get Tag)))
   | (Eq _ | Neq _), [ x; y ] ->
       (* Values are compared as pointers: their integers may be computed
          before a GC (and merged by LLVM) and compared after *)
@@ -757,8 +995,13 @@ let simple_prim ctx p args =
       in
       if both_ints
       then Tag, bool_of_i1 b (ins b "icmp %s iW %s, %s" op (x.get Tag) (y.get Tag))
-      else Tag, bool_of_i1 b (ins b "icmp %s ptr addrspace(1) %s, %s" op (x.get Val) (y.get Val))
+      else
+        ( Tag
+        , bool_of_i1
+            b
+            (ins b "icmp %s ptr addrspace(1) %s, %s" op (x.get Val) (y.get Val)) )
   | Lt, [ x; y ] -> Tag, bool_of_i1 b (ins b "icmp slt iW %s, %s" (x.get Tag) (y.get Tag))
   | Le, [ x; y ] -> Tag, bool_of_i1 b (ins b "icmp sle iW %s, %s" (x.get Tag) (y.get Tag))
-  | Ult, [ x; y ] -> Tag, bool_of_i1 b (ins b "icmp ult iW %s, %s" (x.get Tag) (y.get Tag))
+  | Ult, [ x; y ] ->
+      Tag, bool_of_i1 b (ins b "icmp ult iW %s, %s" (x.get Tag) (y.get Tag))
   | _ -> assert false

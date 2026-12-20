@@ -16,7 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
 (* The functions of the applications ([camll_applyN], the partial
    applications, [camll_call_exact]) and the IR prelude *)
 
@@ -51,7 +50,9 @@ let apply buf n =
   emitf b "br i1 %s, label %%exact, label %%slow, !prof !1" c;
   switch_to b "exact";
   let code = ins b "load ptr, ptr addrspace(1) %%f" in
-  let r = ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed args) (vt, "%f")) in
+  let r =
+    ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed args) (vt, "%f"))
+  in
   emitf b "ret %s %s" vt r;
   switch_to b "slow";
   emitf
@@ -60,12 +61,15 @@ let apply buf n =
     ar
     (String.concat
        ~sep:" "
-       (List.init ~len:(n - 1) ~f:(fun k -> Printf.sprintf "iW %d, label %%over%d" (k + 1) (k + 1))));
+       (List.init ~len:(n - 1) ~f:(fun k ->
+            Printf.sprintf "iW %d, label %%over%d" (k + 1) (k + 1))));
   for k = 1 to n - 1 do
     switch_to b (Printf.sprintf "over%d" k);
     let first, rest = List.take k args in
     let code = ins b "load ptr, ptr addrspace(1) %%f" in
-    let r = ins b "call tailcc %s %s(%s)" vt code (pass_args b (typed first) (vt, "%f")) in
+    let r =
+      ins b "call tailcc %s %s(%s)" vt code (pass_args b (typed first) (vt, "%f"))
+    in
     let ri = to_int b r in
     let e = ins b "icmp eq iW %s, 2" (ins b "and iW %s, 3" ri) in
     emitf b "br i1 %s, label %%exn%d, label %%next%d, !prof !0" e k k;
@@ -73,7 +77,12 @@ let apply buf n =
     emitf b "ret %s %s" vt r;
     switch_to b (Printf.sprintf "next%d" k);
     let r' =
-      ins b "musttail call tailcc %s @camll_apply%d(%s)" vt (n - k) (pass_args b (typed rest) (vt, r))
+      ins
+        b
+        "musttail call tailcc %s @camll_apply%d(%s)"
+        vt
+        (n - k)
+        (pass_args b (typed rest) (vt, r))
     in
     emitf b "ret %s %s" vt r'
   done;
@@ -104,13 +113,20 @@ let pap buf ~max_arity m =
     b
     "switch iW %s, label %%default [ %s ]"
     n
-    (String.concat ~sep:" " (List.map cases ~f:(fun k -> Printf.sprintf "iW %d, label %%n%d" k k)));
+    (String.concat
+       ~sep:" "
+       (List.map cases ~f:(fun k -> Printf.sprintf "iW %d, label %%n%d" k k)));
   List.iter cases ~f:(fun k ->
       switch_to b (Printf.sprintf "n%d" k);
       let given = List.init ~len:k ~f:(fun i -> load_field b "%self" (start + 1 + i)) in
       let code = ins b "load ptr, ptr addrspace(1) %s" f in
       let r =
-        ins b "musttail call tailcc %s %s(%s)" vt code (pass_args b (typed (given @ args)) (vt, f))
+        ins
+          b
+          "musttail call tailcc %s %s(%s)"
+          vt
+          code
+          (pass_args b (typed (given @ args)) (vt, f))
       in
       emitf b "ret %s %s" vt r);
   switch_to b "default";
@@ -126,7 +142,12 @@ let effect_apply buf =
       let args = List.init ~len:n ~f:(fun i -> vt, Printf.sprintf "%%a%d" i) in
       let params = receive_params b args (vt, "%f") in
       let r =
-        ins b "musttail call tailcc %s @camll_apply%d(%s)" vt n (pass_args b args (vt, "%f"))
+        ins
+          b
+          "musttail call tailcc %s @camll_apply%d(%s)"
+          vt
+          n
+          (pass_args b args (vt, "%f"))
       in
       emitf b "ret %s %s" vt r;
       Printf.bprintf
@@ -145,7 +166,8 @@ let call_exact buf ~max_arity =
     "switch iW %%n, label %%default [ %s ]"
     (String.concat
        ~sep:" "
-       (List.init ~len:max_arity ~f:(fun k -> Printf.sprintf "iW %d, label %%n%d" (k + 1) (k + 1))));
+       (List.init ~len:max_arity ~f:(fun k ->
+            Printf.sprintf "iW %d, label %%n%d" (k + 1) (k + 1))));
   for k = 1 to max_arity do
     switch_to b (Printf.sprintf "n%d" k);
     let args =
@@ -158,7 +180,12 @@ let call_exact buf ~max_arity =
   done;
   switch_to b "default";
   emit b "unreachable";
-  Printf.bprintf buf "define %s @camll_call_exact(%s %%f, iW %%n, ptr %%args) %s {\n" vt vt gc;
+  Printf.bprintf
+    buf
+    "define %s @camll_call_exact(%s %%f, iW %%n, ptr %%args) %s {\n"
+    vt
+    vt
+    gc;
   finish b buf
 
 let prelude () =
@@ -311,7 +338,8 @@ let tls_helpers () =
     ~sep:""
     (List.map
        (List.filter Ll_target.tls_variables ~f:(fun name ->
-            !Ll_target.portable || not (List.mem ~eq:String.equal name [ "camll_msg"; "camll_msg_n" ])))
+            !Ll_target.portable
+            || not (List.mem ~eq:String.equal name [ "camll_msg"; "camll_msg_n" ])))
        ~f:(fun name ->
          let body =
            match !Ll_target.tls with
@@ -323,12 +351,14 @@ let tls_helpers () =
                  \  %%a = getelementptr i8, ptr %%tp, iW %%o\n\
                  \  ret ptr %%a\n"
                  name
-           | Call -> Printf.sprintf "  %%a = call ptr @camll_tlsaddr_%s()\n  ret ptr %%a\n" name
+           | Call ->
+               Printf.sprintf "  %%a = call ptr @camll_tlsaddr_%s()\n  ret ptr %%a\n" name
          in
          let decl =
            match !Ll_target.tls with
            | Ll_target.Direct -> ""
-           | Aarch64_thread_pointer -> Printf.sprintf "@camll_tlsofs_%s = external global iW\n" name
+           | Aarch64_thread_pointer ->
+               Printf.sprintf "@camll_tlsofs_%s = external global iW\n" name
            | Call -> Printf.sprintf "declare ptr @camll_tlsaddr_%s() #1\n" name
          in
          Printf.sprintf "%sdefine internal ptr @camll_tls.%s() #2 {\n%s}\n" decl name body))
@@ -395,4 +425,4 @@ attributes #4 = { nounwind willreturn allockind("alloc") "alloc-family"="camll" 
 !6 = !{!5, !5, i64 0}
 !8 = !{}
 |}
-    ^ Printf.sprintf "!7 = !{!\"%s\\00\"}\n" (if word_size () = 8 then "rsp" else "esp")
+  ^ Printf.sprintf "!7 = !{!\"%s\\00\"}\n" (if word_size () = 8 then "rsp" else "esp")
