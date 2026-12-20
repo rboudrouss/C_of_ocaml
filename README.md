@@ -283,6 +283,11 @@ threads. The code is 1.2 to 1.3 times slower than the C code compiled by
 emcc, records no backtraces, and a plugin cannot bring C stubs of its own.
 See [compiler/lib-lwasm/README.md](compiler/lib-lwasm/README.md).
 
+c_of_ocaml also installs `share/c_of_ocaml/lwasmc.bc`, a bytecode program
+which registers this backend as the callback `c_of_ocaml.lwasm_compile`. A host
+compiles it to wasm and loads it to compile bytecode while it runs (ocaml-emcc's
+`--arbitrary-bytecode compiled`).
+
 ## Limitations
 
 - Without the interpreter in the host (see [Bytecode](#bytecode)), bytecode
@@ -654,7 +659,8 @@ The `c_of_ocaml` command is in `compiler/bin-c_of_ocaml/`. The C backend
 (closure conversion, call graph analyses, unboxing and code generation) is in
 `compiler/lib-c/`, described in its own README. The runtime support linked
 with the generated code, `camlc.h` and `camlc_runtime.c`, is in `runtime/c/`.
-The experimental wasm backend is in `compiler/lib-lwasm/`. The test drivers
+The experimental wasm backend is in `compiler/lib-lwasm/`, `lwasmc.bc` in
+`compiler/lwasm-compiler/`. The test drivers
 are the `tools/c_of_ocaml_*.sh` scripts and `tools/lwasm_tests.sh`.
 Everything else comes from js_of_ocaml.
 

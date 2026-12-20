@@ -1,0 +1,13 @@
+(executable
+ (name lwasmc)
+ (modes byte)
+ (enabled_if
+  (>= %{ocaml_version} 5.0))
+ (libraries lwasm_of_ocaml_compiler js_of_ocaml-compiler))
+
+(install
+ (section share)
+ (package c_of_ocaml)
+ (enabled_if
+  (>= %{ocaml_version} 5.0))
+ (files lwasmc.bc))
