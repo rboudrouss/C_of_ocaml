@@ -99,7 +99,11 @@ stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
   cannot raise are found by a first translation of the program; they may
   then return unboxed numbers. C primitives which may raise are called
   through wrappers (`camll_ccallN`) turning their `longjmp` into an
-  exception result.
+  exception result. Those declared `[@@noalloc]`, by the interfaces of the
+  program (their `.cmi`, found next to its libraries, if it has the digest
+  the program was linked with) or by the implementations of the standard
+  library (`.cmt`), are called directly, as native code does: the C
+  function of native code, with its unboxed or untagged arguments.
 
 - **Backtraces** are those of the bytecode: the locations (enclosing
   definition, range) are those of the debug events of the bytecode, the
