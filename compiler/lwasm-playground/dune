@@ -1,0 +1,10 @@
+(executable
+ (name playground)
+ (modes byte)
+ (optional)
+ (link_flags (-linkall))
+ (libraries
+  compiler-libs.bytecomp
+  lwasm_of_ocaml_compiler
+  js_of_ocaml
+  ocaml-emcc.dynlink))
