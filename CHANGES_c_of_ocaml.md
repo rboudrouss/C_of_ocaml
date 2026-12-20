@@ -20,6 +20,9 @@
   the overwritten value while the major GC was sweeping, before it marks,
   which corrupted the heap (a `Hashtbl` of 300 000 entries crashed or lost
   entries, depending on the size of the minor heap).
+- Fix: the reentry of the toplevel loops passed the exception of a handler
+  of the loop on its normal exit, where it is unbound ("unbound variable"
+  in a plugin compiled with `--cps-stack`).
 
 ## 0.1.0 (2026-11-25)
 

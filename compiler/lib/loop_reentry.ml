@@ -310,6 +310,10 @@ let f p =
                   Freevars.iter_block_bound_vars
                     (fun x -> defined := Var.Map.add x pc !defined)
                     b;
+                  (match b.branch with
+                  | Pushtrap (_, x, (handler, _)) ->
+                      defined := Var.Map.add x handler !defined
+                  | _ -> ());
                   List.iter b.body ~f:(fun i ->
                       match i with
                       | Assign _ -> ok := false
