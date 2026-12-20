@@ -103,6 +103,7 @@ typedef ucontext_t camll_context;
 #include <caml/domain.h>
 #include <caml/minor_gc.h>
 #include <caml/major_gc.h>
+#include <caml/io.h>
 
 #if OCAML_VERSION_MAJOR < 5
 #error "llvm_of_ocaml: the runtime of OCaml 5 is needed"
@@ -1033,6 +1034,121 @@ value camll_domain_spawn(value callback, value term_sync)
 /****************************************************************/
 /* Exceptions */
 
+/* All the exception contexts are created by [CAMLL_CCALL], so on x86 they
+   can use the lightweight builtin setjmp, with this [caml_raise] (and the
+   rest of runtime/fail_byt.c) */
+#if CAMLL_OCAML_5_5 && (defined(__x86_64__) || defined(__i386__))
+typedef void *camll_jmp_buf[5];
+#define CAMLL_SETJMP(buf) __builtin_setjmp(buf)
+
+CAMLexport void caml_raise(value v)
+{
+  Caml_check_caml_state();
+  caml_channel_cleanup_on_raise();
+  v = caml_process_pending_actions_with_root_res(v).data;
+  if (Caml_state->external_raise == NULL) {
+    caml_terminate_signals();
+    caml_fatal_uncaught_exception(v);
+  }
+  *Caml_state->external_raise->exn_bucket = v;
+  Caml_state->local_roots = Caml_state->external_raise->local_roots;
+  __builtin_longjmp(*(camll_jmp_buf *)Caml_state->external_raise->jmp, 1);
+}
+
+static void camll_check_global_data(char const *name, char const *msg)
+{
+  if (!Is_block(caml_global_data)) {
+    if (msg)
+      fprintf(stderr, "Fatal error: exception %s(\"%s\")\n", name, msg);
+    else
+      fprintf(stderr, "Fatal error: exception %s during initialisation\n", name);
+    exit(2);
+  }
+}
+
+static value camll_predefined_exn(char const *name, int i)
+{
+  camll_check_global_data(name, NULL);
+  return Field(caml_global_data, i);
+}
+
+CAMLexport value caml_exception_failure(char const *msg)
+{
+  camll_check_global_data("Failure", msg);
+  return caml_exception_with_string(Field(caml_global_data, FAILURE_EXN), msg);
+}
+
+CAMLexport value caml_exception_failure_value(value msg)
+{
+  camll_check_global_data("Failure", String_val(msg));
+  return caml_exception_with_arg(Field(caml_global_data, FAILURE_EXN), msg);
+}
+
+CAMLexport value caml_exception_invalid_argument(char const *msg)
+{
+  camll_check_global_data("Invalid_argument", msg);
+  return caml_exception_with_string(Field(caml_global_data, INVALID_EXN), msg);
+}
+
+CAMLexport value caml_exception_invalid_argument_value(value msg)
+{
+  camll_check_global_data("Invalid_argument", String_val(msg));
+  return caml_exception_with_arg(Field(caml_global_data, INVALID_EXN), msg);
+}
+
+CAMLexport value caml_exception_array_bound_error(void)
+{
+  return caml_exception_invalid_argument("index out of bounds");
+}
+
+CAMLexport value caml_exception_out_of_memory(void)
+{
+  return camll_predefined_exn("Out_of_memory", OUT_OF_MEMORY_EXN);
+}
+
+CAMLexport value caml_exception_stack_overflow(void)
+{
+  return camll_predefined_exn("Stack_overflow", STACK_OVERFLOW_EXN);
+}
+
+CAMLexport value caml_exception_sys_error(value msg)
+{
+  camll_check_global_data("Sys_error", String_val(msg));
+  return caml_exception_with_arg(Field(caml_global_data, SYS_ERROR_EXN), msg);
+}
+
+CAMLexport value caml_exception_end_of_file(void)
+{
+  return camll_predefined_exn("End_of_file", END_OF_FILE_EXN);
+}
+
+CAMLexport value caml_exception_zero_divide(void)
+{
+  return camll_predefined_exn("Division_by_zero", ZERO_DIVIDE_EXN);
+}
+
+CAMLexport value caml_exception_not_found(void)
+{
+  return camll_predefined_exn("Not_found", NOT_FOUND_EXN);
+}
+
+CAMLexport value caml_exception_sys_blocked_io(void)
+{
+  return camll_predefined_exn("Sys_blocked_io", SYS_BLOCKED_IO);
+}
+
+int caml_is_special_exception(value exn)
+{
+  if (!Is_block(caml_global_data)) return 0;
+  return exn == Field(caml_global_data, MATCH_FAILURE_EXN)
+      || exn == Field(caml_global_data, ASSERT_FAILURE_EXN)
+      || exn == Field(caml_global_data, UNDEFINED_RECURSIVE_MODULE_EXN);
+}
+#else
+typedef sigjmp_buf camll_jmp_buf;
+#define CAMLL_SETJMP(buf) sigsetjmp(buf, 0)
+#endif
+
 /* Backtraces: the locations of raises and calls */
 /* Call [f], turning an exception it raises with longjmp into an
    exception result. The links of the segments of the stack are those of
@@ -1040,7 +1156,7 @@ value camll_domain_spawn(value callback, value term_sync)
 #define CAMLL_CCALL(call)                                               \
   if (CAMLL_UNLIKELY(camll_async_exn != Val_unit))                      \
     return camll_take_async_exn();                                      \
-  struct longjmp_buffer buf;                                            \
+  camll_jmp_buf buf;                                                    \
   volatile value exn = Val_unit;                                        \
   struct caml_exception_context ctx;                                    \
   struct caml_exception_context *saved = Caml_state->external_raise;    \
@@ -1048,10 +1164,10 @@ value camll_domain_spawn(value callback, value term_sync)
   struct camll_link *volatile links = fiber->links;                     \
   char *volatile last_sp = fiber->last_sp;                              \
   value res;                                                            \
-  ctx.jmp = &buf;                                                       \
+  ctx.jmp = (struct longjmp_buffer *)&buf;                              \
   ctx.local_roots = Caml_state->local_roots;                            \
   ctx.exn_bucket = &exn;                                                \
-  if (sigsetjmp(buf.buf, 0)) {                                          \
+  if (CAMLL_SETJMP(buf)) {                                              \
     Caml_state->external_raise = saved;                                 \
     fiber->links = links;                                               \
     fiber->last_sp = last_sp;                                           \
