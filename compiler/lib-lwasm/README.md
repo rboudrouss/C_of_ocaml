@@ -31,6 +31,19 @@ C text:
   `__memory_base` and `__table_base`, `GOT.mem`/`GOT.func` imports). It also
   coalesces locals, which keeps the frames of the engine small (deep
   recursions).
+- With double translation (`--effects double-translation`, `--cps-stack`),
+  `lw_func.ml` translates the CPS versions of the functions like the
+  others, and the closures hold the code pointer of the CPS version after
+  the closure info (`camlc_no_cps`, from the host, for the functions
+  without one). CPS calls are `return_call`, so unlike the C code they need
+  no trampoline, but for one path: an unknown function applied to more or
+  fewer arguments than its arity goes through `camlc_applyv_cps` of the
+  host, which is not a tail call, so `camlc_apply_cpsN_slow` decrements
+  `camlc_cps_depth` and bounces to the trampoline as the C code does. A CPS
+  call of a function without CPS version calls it in direct style, with
+  the continuation on the shadow stack, then calls the continuation. With
+  `--cps-stack`, a function past the segment limit calls `camlc_c_N`, which
+  runs its CPS version on the heap (`camlc_cps_stack`).
 - `lw_compile.ml` is the entry point (`.cmo`, `.cma` or a linked program),
   also used by the in-browser playground (`compiler/lwasm-playground`).
 

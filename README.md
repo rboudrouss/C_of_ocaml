@@ -35,7 +35,8 @@ page and runs it (see [below](#compiling-ocaml-in-a-web-page)).
 | Compile time (small plugin) | about 0.7 s | a few milliseconds |
 | Size (small plugin) | about 20 KB | 3 to 4 times smaller |
 | Speed | reference | 1.16 to 1.3 times slower (geometric means), plus 90 ms of startup |
-| Effects, `--cps-stack`, backtraces, own C stubs | yes | no |
+| Effects, `--cps-stack`, JSPI | yes | yes |
+| Backtraces, own C stubs | yes | no |
 
 ## Requirements
 
@@ -43,7 +44,7 @@ page and runs it (see [below](#compiling-ocaml-in-a-web-page)).
 - To build the host program:
   [ocaml-emcc](https://github.com/rboudrouss/ocaml-emcc) with emsdk, in
   compiled mode (the default), with wasm tail calls (the default, not
-  `--no-tail-calls`), without `--threads` and without effect handlers.
+  `--no-tail-calls`), and without `--threads`.
 - Plugins need no tool other than c_of_ocaml.
 
 ## Building
@@ -114,6 +115,25 @@ let () =
     | Ok () -> print_endline "loaded"
     | Error e -> prerr_endline (Printexc.to_string e))
 ```
+
+### Options of the host
+
+A plugin is compiled with the options of its host that change the code:
+
+| host (`ocaml-emcc link`) | plugin (`c_of_ocaml`) |
+| --- | --- |
+| (none) | (none) |
+| `--effects double-translation` | `--effects double-translation` |
+| `--cps-stack` | `--cps-stack` |
+| `--jspi` | (none: the code for new segments is always there) |
+
+`--effects double-translation` and `--cps-stack` give the functions which
+may perform an effect, or recurse, a second version in continuation-passing
+style, as in the C backend (see "Effect handlers" and "CPS stack" in the
+[README of master](https://github.com/rboudrouss/C_of_ocaml/blob/master/README.md)).
+The loader refuses a plugin whose double translation differs from that of
+its host. JSPI and `--cps-stack` let recursions go deeper than the stack of
+the wasm engine: on new segments of it, or in CPS on the heap.
 
 ### Whole programs
 
@@ -195,12 +215,26 @@ compiler). `compiler/lwasm-playground/test.js` does the same under node.
 
 `tools/lwasm_tests.sh` runs the tests of `compiler/tests-ocaml` and
 `compiler/tests-c` as plugins of a host that it builds with ocaml-emcc (see
-its header for its variables). With OCaml 5.5, 191 of the 245 tests that
-ocamlc compiles pass. The others use effects or domains, need arguments,
-files or C stubs, are known failures of the C backend, or fail the same way
-with the plugins built by `ocaml-emcc plugin` (deep recursions without JSPI,
-marshaled closures, memprof). The four plugins of ocaml-emcc's
-`tests/dynlink`, compiled by this backend, give its expected output.
+its header for its variables, `HOST_FLAGS` and `COOC_FLAGS` for the options
+of the host and of the plugins). With OCaml 5.5, of the 248 tests that
+ocamlc compiles:
+
+| host and plugins | pass |
+| --- | ---: |
+| no option | 194 |
+| `--jspi` (host) | 198 |
+| `--effects double-translation` | 225 |
+| `--cps-stack` | 229 |
+| `--effects double-translation`, `--jspi` (host) | 229 |
+
+Without double translation, the tests of effect handlers fail, and without
+JSPI or `--cps-stack` some deep recursions. The 19 tests failing in all
+modes start domains, need arguments, files or C stubs, are known failures of
+the C backend, or fail the same way with the plugins built by `ocaml-emcc
+plugin` (marshaled closures, memprof); two print an uncaught exception
+through the host rather than as OCaml does. The four plugins of
+ocaml-emcc's `tests/dynlink`, compiled by this backend, give its expected
+output.
 
 ## Performance
 
@@ -240,12 +274,9 @@ python3 bench.py report results/*.jsonl
 
 ## Limitations
 
-- OCaml 5, wasm32. Hosts with wasm tail calls, without threads, without
-  effect handlers.
-- No effect handlers (double translation and `--cps-stack` are refused).
+- OCaml 5, wasm32. Hosts with wasm tail calls, without threads.
 - No backtraces: the debug information is ignored.
 - A plugin cannot bring C stubs of its own.
-- The code for the segmented stack of JSPI hosts is generated but untested.
 
 ## How it works
 
