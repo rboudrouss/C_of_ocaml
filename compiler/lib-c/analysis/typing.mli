@@ -67,7 +67,8 @@ val prepare : global_flow_state:Global_flow.state -> Code.program -> unit
 (** To call once before [f] *)
 
 val f :
-     global_flow_state:Global_flow.state
+     ?box_at_branches:bool
+  -> global_flow_state:Global_flow.state
   -> global_flow_info:Global_flow.info
   -> fun_info:Call_graph_analysis.t
   -> unboxed_returns:(Code.Var.t -> bool)
@@ -77,4 +78,6 @@ val f :
   -> t
 (** [boxed]: variables which must be boxed. [unboxed_returns]: the
     functions which may return unboxed numbers (those which cannot raise),
-    if they are only called directly. *)
+    if they are only called directly. [box_at_branches]: the code generator
+    boxes the numbers given to block parameters holding values at the
+    branches (default [false]). *)

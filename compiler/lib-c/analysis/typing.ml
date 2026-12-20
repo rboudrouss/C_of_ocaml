@@ -596,7 +596,7 @@ let type_specialized_primitive types global_flow_state name args =
       ignore global_flow_state;
       false
 
-let box_numbers ~boxed p st types =
+let box_numbers ~box_at_branches ~boxed p st types =
   (* We box numbers eagerly if the boxed value is ever used, except the
      numbers which [box_at_calls] allows to box at each call they are passed
      to (the C code boxes the arguments given to parameters holding
@@ -646,6 +646,19 @@ let box_numbers ~boxed p st types =
            | _ -> false)
     | _ -> false
   in
+  (* Boxing [y] at the branches to the block of the parameter [x] does not
+     allocate more often either: that block is outside of loops and the
+     definition of [y] in a loop *)
+  let box_at_branch x y =
+    box_at_branches
+    &&
+    match Var.Hashtbl.find_opt def_block x, Var.Hashtbl.find_opt def_block y with
+    | Some b, Some def -> (not (Addr.Map.mem b in_loop)) && Addr.Map.mem def in_loop
+    | _ -> false
+  in
+  let boxed_at_phi x y =
+    if Var.ISet.mem function_parameters x then box_at_calls y else box_at_branch x y
+  in
   let should_box = Var.ISet.empty () in
   let rec box y =
     if not (Var.ISet.mem should_box y)
@@ -669,9 +682,7 @@ let box_numbers ~boxed p st types =
           | Expr _ -> ()
           | Phi { known; _ } ->
               (* The values given to function parameters come from calls *)
-              let param = Var.ISet.mem function_parameters y in
-              Var.Set.iter (fun y' -> if not (param && box_at_calls y') then box y') known
-          )
+              Var.Set.iter (fun y' -> if not (boxed_at_phi y y') then box y') known)
       | Number (_, Boxed) | Int _ | Tuple _ | Bigarray _ | Null | Bot -> ())
   in
   List.iter ~f:box boxed;
@@ -683,9 +694,7 @@ let box_numbers ~boxed p st types =
       | Phi { known; _ } -> (
           match Var.Tbl.get types x with
           | Number (_, Unboxed) -> ()
-          | _ ->
-              let param = Var.ISet.mem function_parameters x in
-              Var.Set.iter (fun y -> if not (param && box_at_calls y) then box y) known)
+          | _ -> Var.Set.iter (fun y -> if not (boxed_at_phi x y) then box y) known)
       | Expr _ -> ())
     st.global_flow_state.vars;
   Code.fold_closures
@@ -795,6 +804,7 @@ type t =
 let prepare ~global_flow_state p = update_deps global_flow_state p
 
 let f
+    ?(box_at_branches = false)
     ~global_flow_state
     ~global_flow_info
     ~fun_info
@@ -816,7 +826,7 @@ let f
   in
   let types = solver st in
   Var.Tbl.set types deadcode_sentinel (Int Normalized);
-  box_numbers ~boxed p st types;
+  box_numbers ~box_at_branches ~boxed p st types;
   if times () then Format.eprintf "  type analysis: %a@." Timer.print t;
   if debug ()
   then (

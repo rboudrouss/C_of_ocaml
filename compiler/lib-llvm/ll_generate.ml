@@ -103,6 +103,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   in
   let typing ~unboxed_returns =
     Typing.f
+      ~box_at_branches:true
       ~global_flow_state
       ~global_flow_info
       ~fun_info
