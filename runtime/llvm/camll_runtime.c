@@ -1945,6 +1945,16 @@ __asm__(".text\n"
         CAMLL_JUMP
         ".size camll_fiber_return, .-camll_fiber_return\n");
 
+#ifdef CAMLL_UNWIND
+#define CAMLL_SWITCH_RAISE
+#else
+#define CAMLL_SWITCH_RAISE                              \
+  "  movq %c[d_raise](%%r8), %%rbx\n"                   \
+  "  movq %%rbx, %c[f_raise](%%rax)\n"                  \
+  "  movq %c[f_raise](%%r10), %%rbx\n"                  \
+  "  movq %%rbx, %c[d_raise](%%r8)\n"
+#endif
+
 /* The usual cases, without calls: the running fiber (in [%rax]) left for
    the fiber [%r10] ([%r11]: the offset of [camll_running]) */
 #define CAMLL_FAST_SWITCH                               \
@@ -1961,10 +1971,7 @@ __asm__(".text\n"
   "  movq %%rbx, %c[f_roots](%%rax)\n"                  \
   "  movq %c[f_roots](%%r10), %%rbx\n"                  \
   "  movq %%rbx, %c[d_roots](%%r8)\n"                   \
-  "  movq %c[d_raise](%%r8), %%rbx\n"                   \
-  "  movq %%rbx, %c[f_raise](%%rax)\n"                  \
-  "  movq %c[f_raise](%%r10), %%rbx\n"                  \
-  "  movq %%rbx, %c[d_raise](%%r8)\n"                   \
+  CAMLL_SWITCH_RAISE                                    \
   "  movq %%r10, %c[d_stack](%%r8)\n"                   \
   "  movl $0, %c[f_running](%%rax)\n"                   \
   "  movl $1, %c[f_running](%%r10)\n"                   \
