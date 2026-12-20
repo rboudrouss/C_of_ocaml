@@ -1144,13 +1144,6 @@ void camll_modify(volatile value *fp, value val)
   caml_modify(fp, val);
 }
 
-extern value caml_domain_spawn(value callback, value term_sync);
-
-value camll_domain_spawn(value callback, value term_sync)
-{
-  return caml_domain_spawn(callback, term_sync);
-}
-
 /****************************************************************/
 /* Exceptions */
 
@@ -1345,6 +1338,13 @@ value camll_ccallv(camll_primv f, value *argv, int argc)
   CAMLxparamN(args, argc);
   r = camll_ccallv_rooted(f, args, argc);
   CAMLreturn(r);
+}
+
+extern value caml_domain_spawn(value callback, value term_sync);
+
+value camll_domain_spawn(value callback, value term_sync)
+{
+  return camll_ccall2(caml_domain_spawn, callback, term_sync);
 }
 
 value camll_raise_zero_divide(void)
