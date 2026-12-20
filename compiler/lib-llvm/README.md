@@ -1,7 +1,8 @@
 # The LLVM backend of llvm_of_ocaml
 
 > Experimental, mostly vibe-coded and not actively maintained: it lives on
-> the `exp-llvm` branch only (see the top-level [README](../../README.md)).
+> the `exp-llvm` branch only. The top-level [README](../../README.md) says
+> how to build and use llvm_of_ocaml; this one describes its internals.
 
 `llvm_of_ocaml program.bc -o program` compiles an OCaml bytecode executable
 to native code through LLVM. The bytecode goes through the optimizations of
@@ -13,21 +14,9 @@ interpreter, and with `runtime/llvm/camll_runtime.c`, which replaces the
 parts of the runtime tied to the interpreter (`interp.c`, `callback.c`,
 `backtrace_byt.c`, `meta.c`, `dynlink.c`) and to its stacks (`fiber.c`).
 The C stubs of the libraries are the static libraries of their bytecode
-stubs (`dllNAME.so` in the executable: `libNAME.a`).
-
-## Usage
-
-```sh
-ocamlfind ocamlc -package unix -linkpkg prog.ml -o prog.bc   # or dune, (modes byte)
-llvm_of_ocaml prog.bc -o prog
-```
-
-`opt`, `llc`, `llvm-split`, `objcopy`, `clang` and the `ocamlc` of the switch
-which compiled the bytecode must be in `PATH` (LLVM 19 or later). The stubs
-of the libraries are found from the bytecode; their system libraries are
-given with `-cclib` (`-cclib -lgmp` for zarith). `--opt 3` optimizes the
-intermediate code more, `-O N` sets the level of LLVM, `-j N` the parallel
-jobs of the code generation. Tests: `tools/llvm_of_ocaml_tests.sh`.
+stubs (`dllNAME.so` in the executable: `libNAME.a`). Tests:
+`tools/llvm_of_ocaml_tests.sh` (its header lists its variables, for other
+targets and emulators).
 
 ## Targets
 
@@ -39,13 +28,6 @@ switches fibers with `camll_swap` (x86-64, i686, AArch64) or `swapcontext`,
 and the generated code reaches the thread-local variables through functions
 which do not keep their addresses across calls (a fiber may be resumed by
 another thread).
-
-`--target TRIPLE --sysroot DIR --target-lib DIR` compiles for another
-target, with the runtime of OCaml compiled for it (`caml/`, `libcamlrun.a`,
-the stub libraries, `Makefile.config`: `./configure --host=TRIPLE
-CC="clang --target=TRIPLE --sysroot=DIR" --disable-native-compiler`, then
-`make runtime/libcamlrun.a`). The tests run on another target with `RUN`
-(an emulator) and `TARGET_LIB` (see `tools/llvm_of_ocaml_tests.sh`).
 
 LLVM supports the statepoints and the guaranteed tail calls the generated
 code needs on x86-64, i686, AArch64 and LoongArch64 (not on ARM, RISC-V,
