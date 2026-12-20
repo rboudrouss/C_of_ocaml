@@ -215,6 +215,12 @@ module Param = struct
          excepted)"
       (int 1)
 
+  let o1_rounds =
+    p
+      ~name:"o1-rounds"
+      ~desc:"set the maximum number of rounds of the optimizations at level 1"
+      (int 2)
+
   let tailcall_max_depth =
     p
       ~name:"tc_depth"

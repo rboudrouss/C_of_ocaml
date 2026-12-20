@@ -135,6 +135,8 @@ module Param : sig
 
   val trivial_function_size : unit -> int
 
+  val o1_rounds : unit -> int
+
   val tailcall_max_depth : unit -> int
 
   val constant_max_depth : unit -> int

@@ -248,8 +248,11 @@ let round profile : 'a -> 'a =
 
 (* o1 *)
 
-let o1 =
-  loop 2 "round" (round Profile.O1) 1 +> (flow +> specialize +> eval +> fst) +> print
+let o1 p =
+  (loop (Config.Param.o1_rounds ()) "round" (round Profile.O1) 1
+  +> (flow +> specialize +> eval +> fst)
+  +> print)
+    p
 
 (* o2 *)
 
