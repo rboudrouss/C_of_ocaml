@@ -1339,10 +1339,10 @@ static value camll_ccallv_rooted(camll_primv f, value *argv, int argc)
 value camll_ccallv(camll_primv f, value *argv, int argc)
 {
   CAMLparam0();
-  CAMLlocalN(args, 64);
+  value args[argc];
   value r;
-  if (argc > 64) caml_fatal_error("llvm_of_ocaml: too many arguments");
   for (int i = 0; i < argc; i++) args[i] = argv[i];
+  CAMLxparamN(args, argc);
   r = camll_ccallv_rooted(f, args, argc);
   CAMLreturn(r);
 }
