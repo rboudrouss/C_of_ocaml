@@ -197,10 +197,21 @@ let compile
     if word_size <> 32 then failwith "c_of_ocaml: the wasm backend is 32-bit";
     if Option.is_some manifest_file
     then failwith "c_of_ocaml: no manifest with the wasm backend";
-    if Poly.equal effects (Some `Double_translation)
-    then failwith "c_of_ocaml: the wasm backend does not support effect handlers";
+    let effects =
+      match effects with
+      | Some ((`Disabled | `Double_translation) as e) -> Some e
+      | Some (`Cps | `Jspi | `Native) ->
+          failwith "c_of_ocaml: the wasm backend supports double translation only"
+      | None -> None
+    in
     Config.Flag.enable "inline-small";
-    let code = Lwasm_of_ocaml_compiler.Lw_compile.file ~profile ~toplevel_chunk_size input_file in
+    let code =
+      Lwasm_of_ocaml_compiler.Lw_compile.file
+        ~profile
+        ~toplevel_chunk_size
+        ?effects
+        input_file
+    in
     match output with
     | `File name ->
         let oc = open_out_bin name in

@@ -95,6 +95,10 @@ let stack_limit_offset = 4
 
 let segment_limit_offset = 8
 
+let cps_depth_offset = 20
+
+let bounce_args_offset = 40
+
 let seg_fn_offset = 1064
 
 let seg_offset i = 1072 + (8 * i)

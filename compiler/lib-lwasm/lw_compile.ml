@@ -63,11 +63,9 @@ let performs_effects (p : Code.program) =
   in
   uses p && uses (fst (Deadcode.f (Pure_fun.f p) p))
 
-let channel ?(profile = Profile.O1) ?(toplevel_chunk_size = 2000) ic =
+let channel ?(profile = Profile.O1) ?(toplevel_chunk_size = 2000) ?effects ic =
   if Ocaml_version.compare Ocaml_version.current [ 5; 0 ] < 0
   then failwith "c_of_ocaml: the wasm backend needs OCaml 5";
-  if Config.Flag.cps_recursions ()
-  then failwith "c_of_ocaml: the wasm backend does not support --cps-stack";
   let program, one, imports =
     match Parse_bytecode.from_channel ic with
     | `Exe ->
@@ -90,9 +88,19 @@ let channel ?(profile = Profile.O1) ?(toplevel_chunk_size = 2000) ic =
         , List.concat_map lib.Cmo_format.lib_units ~f:Ocaml_compiler.Cmo_format.imports )
   in
   let interfaces = interfaces imports in
-  if program && performs_effects one.code
-  then failwith "c_of_ocaml: the wasm backend does not support effect handlers";
-  Config.set_effects_backend `Disabled;
+  let double_translation =
+    match effects with
+    | Some `Double_translation -> true
+    | Some `Disabled -> false
+    | None -> Config.Flag.cps_recursions ()
+  in
+  if program && (not double_translation) && performs_effects one.code
+  then
+    failwith
+      "c_of_ocaml: the program performs effects, compile it and its host with \
+       --effects=double-translation";
+  Config.set_effects_backend
+    (if double_translation then `Double_translation else `Disabled);
   let optimized, global_flow_data =
     Driver.optimize_for_wasm ~profile ~shapes:false one.code
   in
@@ -108,8 +116,8 @@ let channel ?(profile = Profile.O1) ?(toplevel_chunk_size = 2000) ic =
     ~toplevel_chunk_size
     closures
 
-let file ?profile ?toplevel_chunk_size name =
+let file ?profile ?toplevel_chunk_size ?effects name =
   let ic = open_in_bin name in
   Fun.protect
     ~finally:(fun () -> close_in ic)
-    (fun () -> channel ?profile ?toplevel_chunk_size ic)
+    (fun () -> channel ?profile ?toplevel_chunk_size ?effects ic)

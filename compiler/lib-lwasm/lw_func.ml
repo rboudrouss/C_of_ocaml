@@ -94,6 +94,37 @@ let segment_thunk mc ret args =
       });
   name
 
+let cps_stack_helper mc n =
+  let name = Printf.sprintf "camlc_c_%d" n in
+  if not (has_func mc.m name)
+  then (
+    let env = { m = mc.m; locals = { next = n + 1; types = [] } } in
+    let args = fresh env I32 in
+    let r = fresh env I32 in
+    let body =
+          get_sp env
+          @ [ i32 (4 * n); i32_sub; Local_tee args ]
+          @ stack_limit env
+          @ [ i32_lt_u; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], []) ]
+          @ set_sp env [ Local_get args ]
+          @ List.concat
+              (List.init ~len:n ~f:(fun i ->
+                   [ Local_get args; Local_get (i + 1); Store (I32_store, 4 * i) ]))
+          @ [ Local_get 0; i32 n; Local_get args ]
+          @ call_v env "camlc_cps_stack" 3
+          @ [ Local_set r ]
+          @ set_sp env [ Local_get args; i32 (4 * n); i32_add ]
+          @ [ Local_get r ]
+    in
+    add_func
+      mc.m
+      { f_name = name
+      ; f_type = value_type (n + 1)
+      ; f_locals = List.rev env.locals.types
+      ; f_body = body
+      });
+  name
+
 type st =
   { mc : mctx
   ; c : fctx
@@ -318,7 +349,14 @@ let closure_words mc functions ~fun_word =
            ]
          in
          let code =
-           if List.length functions > 1 && arity >= 2
+           if double_translation ()
+           then
+             code
+             @ [ (match Var.Map.find_opt g mc.out.cps_pairs with
+                 | Some c -> fun_word (fun_name mc c)
+                 | None -> `Host_fun "camlc_no_cps")
+               ]
+           else if List.length functions > 1 && arity >= 2
            then code @ [ `Int (Int32.of_int 1) ]
            else code
          in
@@ -333,7 +371,8 @@ let static_closure mc functions =
       ~f:(fun w ->
         match w with
         | `Int n -> Lw_data.W_int n
-        | `Fun n -> Lw_data.W_fun n)
+        | `Fun n -> Lw_data.W_fun n
+        | `Host_fun n -> Lw_data.W_host_fun n)
   in
   let off = Lw_data.block mc.data ~tag:Obj.closure_tag words in
   let _, positions = closure_layout functions in
@@ -343,6 +382,7 @@ let static_closure mc functions =
 let translate_closure st f =
   let info = Var.Map.find f st.c.closures in
   match info.functions with
+  | _ when Var.Set.mem f st.c.out.cps_sides -> []
   | (f0, _) :: _ when not (Var.equal f f0) -> []
   | functions ->
       if List.is_empty info.free_variables
@@ -355,7 +395,8 @@ let translate_closure st f =
             ~f:(fun w ->
               match w with
               | `Int n -> [ I32_const n ]
-              | `Fun n -> fun_ptr st.mc n)
+              | `Fun n -> fun_ptr st.mc n
+              | `Host_fun n -> [ Global_get (got_func st.mc.m n) ])
         in
         alloc_block
           st
@@ -425,6 +466,10 @@ let apply st x ~f ~args ~exact =
   match callee st.c x ~f ~exact with
   | Known g -> Direct (fun_name st.mc g), List.concat args @ fe
   | Known_direct _ -> failwith "c_of_ocaml: CPS calls are not supported"
+  | Unknown when is_cps_call st.c x ->
+      out_cps_apply_arity st.c.out n;
+      ( Direct (Printf.sprintf (if exact then "camlc_call_cps%d" else "camlc_apply_cps%d") n)
+      , fe @ List.concat args )
   | Unknown ->
       if exact
       then Indirect (n, fe), List.concat args @ fe
@@ -459,7 +504,60 @@ let boxing_prelude st br traps x ~f ~args ~exact =
                @ [ Store (I32_store, 4 * i) ]))
       @ reload st (f :: args) )
 
+let translate_direct_cps_call st br x g ~f ~args ~exact =
+  let k, prelude = boxing_prelude st br [] x ~f ~args ~exact in
+  let reprs = callee_reprs st.c x ~f ~args ~exact in
+  let boxed = boxed_arguments st.c x ~f ~args ~exact in
+  if not (repr_equal (Var.Hashtbl.find st.c.out.fun_returns g) Value)
+  then failwith "c_of_ocaml: an unboxed result would need to be boxed";
+  let j = ref 0 in
+  let temps =
+    List.map2 (List.combine args reprs) boxed ~f:(fun (a, r) b ->
+        let e =
+          if b
+          then (
+            let e = [ Local_get st.bx; Load (I32_load, 4 * !j) ] in
+            incr j;
+            e)
+          else as_repr st r a
+        in
+        let t = fresh st.e (wasm_type r) in
+        t, e @ [ Local_set t ])
+  in
+  let direct, cont = List.take (List.length args - 1) temps in
+  let kt = fst (List.hd cont) in
+  let fe = fresh st.e I32 in
+  let ks = fresh st.e I32 in
+  let kk = fresh st.e I32 in
+  let pop =
+    if not st.c.framed
+    then if k > 0 then shadow_free st st.bx k else []
+    else pop_frame st
+  in
+  prelude
+  @ List.concat_map temps ~f:snd
+  @ as_value st f
+  @ [ Local_set fe ]
+  @ pop
+  @ get_sp st.e
+  @ [ i32 4; i32_sub; Local_tee ks ]
+  @ stack_limit st.e
+  @ [ i32_lt_u; If (None, call_v st.e "camlc_stack_overflow" 0 @ [ Return ], []) ]
+  @ [ Local_get ks; Local_get kt; Store (I32_store, 0) ]
+  @ set_sp st.e [ Local_get ks ]
+  @ List.map direct ~f:(fun (t, _) -> Local_get t)
+  @ [ Local_get fe; Call (fun_name st.mc g); Local_set st.r ]
+  @ set_sp st.e [ Local_get ks; i32 4; i32_add ]
+  @ is_exception_result [ Local_get st.r ]
+  @ [ If (None, [ Local_get st.r; Return ], []) ]
+  @ [ Local_get st.r; Local_get ks; Load (I32_load, 0); Local_tee kk ]
+  @ field [ Local_get kk ] 0
+  @ [ Return_call_indirect (value_type 2) ]
+
 let translate_tail_call st br x ~f ~args ~exact =
+  match callee st.c x ~f ~exact with
+  | Known_direct g -> translate_direct_cps_call st br x g ~f ~args ~exact
+  | Known _ | Unknown ->
   let k, prelude = boxing_prelude st br [] x ~f ~args ~exact in
   let kind = callee st.c x ~f ~exact in
   let target, args = apply st x ~f ~args ~exact in
@@ -570,6 +668,8 @@ let translate_instr st br traps (i : Code.instr) =
       | Constant c -> set st x (constant_repr st c (var_repr st.c x))
       | Special (Alias_prim name) ->
           failwith (Printf.sprintf "c_of_ocaml: unsupported alias primitive %s" name)
+      | Prim (Extern ("caml_cps_closure", _), [ Pv d; Pv _ ]) ->
+          define st x Value (as_value st d)
       | Prim (Extern (name, _), args) -> (
           let args = List.map args ~f:(fun a -> prim_arg st a) in
           let n = List.length args in
@@ -861,6 +961,17 @@ let rec translate_function
   in
   let segment_code () =
     match fn with
+    | Some f
+      when Var.Set.mem f mc.out.cps_fallback
+           && repr_equal ctx.ret Value
+           && List.for_all (Var.Hashtbl.find mc.out.fun_reprs f) ~f:(fun r ->
+               repr_equal r Value) ->
+        let helper = cps_stack_helper mc (List.length params) in
+        as_value st f
+        @ List.map params ~f:(fun x -> Local_get (local st x))
+        @ [ Call helper ]
+        @ (if raises then [] else call_v e "camlc_cps_stack_noexc" 1)
+        @ [ Return ]
     | Some f ->
         let reprs = Var.Hashtbl.find mc.out.fun_reprs f in
         let args =

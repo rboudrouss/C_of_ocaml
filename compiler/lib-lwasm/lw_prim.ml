@@ -829,6 +829,27 @@ let translate env data name (args : parg list) =
                       ])
               | ("%perform" | "%reperform" | "%resume" | "%with_stack" | "%with_stack_bind"), _
                 -> Checked (call_v env "camlc_raise_unhandled_effect" 0)
+              | ( ( "caml_perform_effect"
+                  | "caml_reperform_effect"
+                  | "caml_resume_stack"
+                  | "caml_resume"
+                  | "caml_raise_unhandled" )
+                , _ )
+                when C_repr.double_translation () ->
+                  Checked
+                    (List.concat (List.init ~len:n ~f:a)
+                    @ call_v env ("camlc" ^ String.sub name ~pos:4 ~len:(String.length name - 4)) n)
+              | ( ( "caml_alloc_stack"
+                  | "caml_push_trap"
+                  | "caml_pop_trap"
+                  | "caml_continuation_use_noexc"
+                  | "caml_continuation_use_and_update_handler_noexc" )
+                , _ )
+                when C_repr.double_translation () ->
+                  plain
+                    (List.concat (List.init ~len:n ~f:a)
+                    @ call_v env ("camlc" ^ String.sub name ~pos:4 ~len:(String.length name - 4)) n)
+              | "caml_maybe_attach_backtrace", 2 when C_repr.double_translation () -> plain (a 0)
               | "caml_alloc_dummy_function", 2 ->
                   Checked (ccall env "camlc_alloc_dummy_function" [ a 0; a 1 ])
               | "caml_ml_gc_ramp_up", 1 -> Checked (ccall env "camlc_ml_gc_ramp_up" [ a 0 ])
@@ -855,8 +876,6 @@ let translate env data name (args : parg list) =
                   else Ccallv)))
 
 let primitive env data out name args =
-  if C_repr.double_translation ()
-  then failwith "c_of_ocaml: the wasm backend does not support effect handlers";
   let c = classification out name args in
   let p = translate env data name args in
   (match c, p with

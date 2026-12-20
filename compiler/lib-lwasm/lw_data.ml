@@ -27,6 +27,7 @@ type word =
   | W_val of int
   | W_fun of string
   | W_host of string
+  | W_host_fun of string
 
 type t =
   { m : Lw_wasm.t
@@ -53,6 +54,7 @@ let add t w =
       ignore (elem t.m f);
       add_reloc_word t.m (Reloc_table f) 0l
   | W_host s -> add_reloc_word t.m (Reloc_global (got_mem t.m s)) 0l
+  | W_host_fun s -> add_reloc_word t.m (Reloc_global (got_func t.m s)) 0l
 
 let words t l =
   align_data t.m 4;
@@ -69,7 +71,8 @@ let key l =
          | W_addr o -> "a" ^ string_of_int o
          | W_val o -> "v" ^ string_of_int o
          | W_fun f -> "f" ^ f
-         | W_host s -> "h" ^ s))
+         | W_host s -> "h" ^ s
+         | W_host_fun s -> "g" ^ s))
 
 let block t ~tag fields =
   let l = W_int (Lw_rt.header ~wosize:(List.length fields) ~tag ~color:Lw_rt.static_color) :: fields in
@@ -141,6 +144,7 @@ let word_code t w =
       let i = elem t.m f in
       [ Global_get table_base; I32_const (Int32.of_int i); i32_add ]
   | W_host s -> [ Global_get (got_mem t.m s) ]
+  | W_host_fun s -> [ Global_get (got_func t.m s) ]
 
 let c_string t s =
   match String.Hashtbl.find_opt t.strings s with

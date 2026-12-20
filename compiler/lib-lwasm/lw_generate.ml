@@ -137,6 +137,102 @@ let apply_functions mc n =
     @ List.init ~len:n ~f:a
     @ [ Return_call (Printf.sprintf "camlc_apply%d_slow" n) ])
 
+let cps_apply_functions mc m =
+  let env = module_env mc in
+  let n = m - 1 in
+  let a i = Local_get (i + 1) in
+  let k = Local_get (n + 1) in
+  let args = List.init ~len:n ~f:a in
+  let all = (Local_get 0 :: args) @ [ k ] in
+  let check_overflow p words =
+    get_sp env
+    @ [ i32 (4 * words); i32_sub; Local_tee p ]
+    @ stack_limit env
+    @ [ i32_lt_u; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], []) ]
+    @ set_sp env [ Local_get p ]
+  in
+  let direct = Printf.sprintf "camlc_direct_k%d" n in
+  if not (has_func mc.m direct)
+  then (
+    let ks = n + 2 in
+    let r = n + 3 in
+    let kk = n + 4 in
+    value_func
+      mc.m
+      direct
+      ~params:(n + 2)
+      ~locals:3
+      (check_overflow ks 1
+      @ [ Local_get ks; k; Store (I32_store, 0) ]
+      @ args
+      @ [ Local_get 0; Local_get 0; Load (I32_load, 0) ]
+      @ [ Call_indirect (value_type (n + 1)); Local_set r ]
+      @ set_sp env [ Local_get ks; i32 4; i32_add ]
+      @ is_exception_result [ Local_get r ]
+      @ [ If (None, [ Local_get r; Return ], []) ]
+      @ [ Local_get r; Local_get ks; Load (I32_load, 0); Local_tee kk ]
+      @ [ Local_get kk; Load (I32_load, 0); Return_call_indirect (value_type 2) ]));
+  let call_cps = Printf.sprintf "camlc_call_cps%d" m in
+  let c = n + 2 in
+  value_func
+    mc.m
+    call_cps
+    ~params:(n + 2)
+    ~locals:1
+    ([ Local_get 0; Load (I32_load, 8); Local_tee c ]
+    @ [ Global_get (got_func mc.m "camlc_no_cps"); i32_ne ]
+    @ [ If
+          ( None
+          , args @ [ k; Local_get 0; Local_get c; Return_call_indirect (value_type (m + 1)) ]
+          , [] )
+      ]
+    @ all
+    @ [ Return_call direct ]);
+  let slow = Printf.sprintf "camlc_apply_cps%d_slow" m in
+  let p = n + 2 in
+  let r = n + 3 in
+  value_func
+    mc.m
+    slow
+    ~params:(n + 2)
+    ~locals:2
+    (thread env
+    @ thread env
+    @ [ Load (I32_load, cps_depth_offset); i32 1; i32_sub; Store (I32_store, cps_depth_offset) ]
+    @ thread env
+    @ [ Load (I32_load, cps_depth_offset)
+      ; i32 0
+      ; i32_lt_s
+      ; If
+          ( None
+          , Hint false
+            :: List.concat
+                 (List.init ~len:m ~f:(fun i ->
+                      thread env
+                      @ [ Local_get (i + 1); Store (I32_store, bounce_args_offset + (4 * i)) ]))
+            @ [ Local_get 0; i32 m ]
+            @ call_v env "camlc_cps_bounce" 2
+            @ [ Return ]
+          , [] )
+      ]
+    @ check_overflow p m
+    @ List.concat
+        (List.init ~len:m ~f:(fun i -> [ Local_get p; Local_get (i + 1); Store (I32_store, 4 * i) ]))
+    @ [ Local_get 0; i32 n; Local_get p ]
+    @ call_v env "camlc_applyv_cps" 3
+    @ [ Local_set r ]
+    @ set_sp env [ Local_get p; i32 (4 * m); i32_add ]
+    @ [ Local_get r ]);
+  value_func
+    mc.m
+    (Printf.sprintf "camlc_apply_cps%d" m)
+    ~params:(n + 2)
+    ~locals:0
+    (arity_closinfo [ Local_get 0 ]
+    @ [ i32 n; i32_eq; If (None, all @ [ Return_call call_cps ], []) ]
+    @ all
+    @ [ Return_call slow ])
+
 let missing_primitives data =
   let m = data.Lw_data.m in
   let env = { m; locals = { next = 0; types = [] } } in
@@ -191,8 +287,6 @@ let f
     ~trampolined_calls
     ?(toplevel_chunk_size = 2000)
     closures =
-  if double_translation ()
-  then failwith "c_of_ocaml: the wasm backend does not support effect handlers";
   let { Generate.out
       ; facts
       ; global_flow_info
@@ -239,11 +333,20 @@ let f
   Var.Map.iter
     (fun f (info : Closure_conversion.closure) ->
       match info.functions with
-      | (f0, _) :: _ when Var.equal f f0 && List.is_empty info.free_variables ->
+      | (f0, _) :: _
+        when Var.equal f f0
+             && List.is_empty info.free_variables
+             && not (Var.Set.mem f out.cps_sides) ->
           List.iter (static_closure mc info.functions) ~f:(fun (g, s) ->
               Var.Hashtbl.replace mc.statics g s)
       | _ -> ())
     closures;
+  Var.Hashtbl.iter
+    (fun x (d, _) ->
+      match Var.Hashtbl.find_opt mc.statics d with
+      | Some s -> Var.Hashtbl.replace mc.statics x s
+      | None -> ())
+    global_flow_info.Global_flow.info_cps_closures;
   Var.Hashtbl.iter
     (fun x _ ->
       if not (Var.Hashtbl.mem mc.statics x)
@@ -330,6 +433,7 @@ let f
         ; Local_get 0
         ]);
   IntSet.iter (fun n -> apply_functions mc n) out.apply_arities;
+  IntSet.iter (fun m -> cps_apply_functions mc m) out.cps_apply_arities;
   let open Lw_data in
   let globals_table =
     table data (List.map global_list ~f:(fun x -> W_addr (Var.Hashtbl.find mc.global_offsets x)))
@@ -348,7 +452,7 @@ let f
       ; W_addr units
       ; W_addr imports
       ; W_addr interfaces
-      ; W_int 0l
+      ; W_int (if double_translation () then 1l else 0l)
       ; W_int (Int32.of_int functions_max_arity)
       ; W_fun entry_name
       ]
