@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>llvm_of_ocaml vs ocamlopt</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e4e4e4;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  font: 13px/1.4 system-ui, sans-serif;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  padding: 16px 24px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-1: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #333333;
+    --series-1: #338ced;
+    --series-2: #e76624;
+  }
+}
+body { margin: 0; }
+h1 { font-size: 18px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 24px 0 4px; }
+.meta, .note { color: var(--text-secondary); }
+.legend { display: flex; gap: 16px; margin: 8px 0; color: var(--text-secondary); }
+.legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.legend .l::before { background: var(--series-1); }
+.legend .v::before { border: 2px solid var(--series-2); width: 6px; height: 6px; }
+svg text { fill: var(--text-secondary); font-size: 11px; }
+svg .name { fill: var(--text-primary); }
+.grid { stroke: var(--grid); stroke-width: 1; }
+.one { stroke: var(--text-secondary); stroke-width: 1; }
+.ci { stroke: var(--series-1); stroke-width: 2; stroke-linecap: round; opacity: .45; }
+.dl { fill: var(--series-1); stroke: var(--surface-1); stroke-width: 2; }
+.dv { fill: none; stroke: var(--series-2); stroke-width: 2; }
+.fail { fill: var(--text-primary); }
+.row:hover rect { fill: var(--grid); }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--grid); border-radius: 6px; padding: 6px 8px; display: none; box-shadow: 0 2px 8px #0003; }
+table { border-collapse: collapse; margin-top: 8px; }
+td, th { padding: 2px 10px; text-align: right; border-bottom: 1px solid var(--grid); }
+td:first-child, th:first-child { text-align: left; }
+</style>
+</head>
+<body class="viz-root">
+<h1>llvm_of_ocaml vs ocamlopt flambda -O3</h1>
+<div class="meta" id="meta"></div>
+<div class="legend"><span class="l">llvm_of_ocaml / flambda (line: 95% interval)</span><span class="v">ocamlopt (no flambda) / flambda</span></div>
+<div class="note">Median __METRIC__ relative to flambda -O3, log scale; left of 1 is faster.</div>
+<div id="charts"></div>
+<details><summary>Table</summary><table id="table"></table></details>
+<div id="tip"></div>
+<script>
+const data = __DATA__, meta = __META__;
+const order = ["micro", "sandmark", "parallel", "app"];
+document.getElementById("meta").textContent = meta.date ? `${meta.date} · ${meta.cpu} · repository ${meta.repo} · LLVM ${meta.llvm}` : "";
+const lo = 0.125, hi = 4, W = 760, L = 190, R = 20, rowH = 18;
+const x = v => L + (Math.log(Math.min(hi, Math.max(lo, v))) - Math.log(lo)) / (Math.log(hi) - Math.log(lo)) * (W - L - R);
+const tip = document.getElementById("tip");
+const fmt = v => v == null ? "–" : v.toFixed(2);
+for (const g of order) {
+  const rows = data.filter(d => d.g === g).sort((a, b) => a.r - b.r);
+  if (!rows.length) continue;
+  const ok = rows.filter(d => d.ok);
+  const gm = Math.exp(ok.reduce((s, d) => s + Math.log(d.r), 0) / ok.length);
+  const h2 = document.createElement("h2");
+  h2.textContent = `${g} — ${rows.length} programs, geometric mean ${gm.toFixed(3)}`;
+  document.getElementById("charts").append(h2);
+  const H = rows.length * rowH + 24;
+  let s = `<svg width="${W}" height="${H}" role="img" aria-label="${g}">`;
+  for (const t of [0.125, 0.25, 0.5, 1, 2, 4]) {
+    s += `<line class="${t === 1 ? "one" : "grid"}" x1="${x(t)}" x2="${x(t)}" y1="0" y2="${H - 18}"/>`;
+    s += `<text x="${x(t)}" y="${H - 4}" text-anchor="middle">${t}</text>`;
+  }
+  rows.forEach((d, i) => {
+    const y = i * rowH + rowH / 2;
+    s += `<g class="row" data-i="${data.indexOf(d)}"><rect x="0" y="${y - rowH / 2}" width="${W}" height="${rowH}" fill="transparent"/>`;
+    s += `<text class="name" x="${L - 8}" y="${y + 4}" text-anchor="end">${d.b}${d.ok ? "" : " ✗"}</text>`;
+    if (d.lo && d.hi) s += `<line class="ci" x1="${x(d.lo)}" x2="${x(d.hi)}" y1="${y}" y2="${y}"/>`;
+    if (d.v) s += `<circle class="dv" cx="${x(d.v)}" cy="${y}" r="4"/>`;
+    s += `<circle class="${d.ok ? "dl" : "fail"}" cx="${x(d.r)}" cy="${y}" r="5"/></g>`;
+  });
+  s += "</svg>";
+  const div = document.createElement("div");
+  div.innerHTML = s;
+  document.getElementById("charts").append(div);
+}
+document.addEventListener("mousemove", e => {
+  const g = e.target.closest && e.target.closest(".row");
+  if (!g) { tip.style.display = "none"; return; }
+  const d = data[+g.dataset.i];
+  tip.innerHTML = `<b>${d.b}</b><br>llvm/flambda ${fmt(d.r)} [${fmt(d.lo)}–${fmt(d.hi)}]<br>vanilla/flambda ${fmt(d.v)}${d.ok ? "" : "<br>failed or wrong output"}`;
+  tip.style.display = "block";
+  tip.style.left = e.clientX + 14 + "px";
+  tip.style.top = e.clientY + 10 + "px";
+});
+let t = "<tr><th>benchmark</th><th>group</th><th>llvm/flambda</th><th>interval</th><th>vanilla/flambda</th></tr>";
+for (const d of [...data].sort((a, b) => order.indexOf(a.g) - order.indexOf(b.g) || a.b.localeCompare(b.b)))
+  t += `<tr><td>${d.b}</td><td>${d.g}</td><td>${fmt(d.r)}${d.ok ? "" : " ✗"}</td><td>${fmt(d.lo)}–${fmt(d.hi)}</td><td>${fmt(d.v)}</td></tr>`;
+document.getElementById("table").innerHTML = t;
+</script>
+</body>
+</html>
