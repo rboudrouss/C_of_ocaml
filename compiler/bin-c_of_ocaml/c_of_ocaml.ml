@@ -45,6 +45,7 @@ let usage =
   "Usage: c_of_ocaml [options] program.bc -o program.c\n\
   \       c_of_ocaml [options] program.bc --split DIR\n\
   \       c_of_ocaml [options] plugin.cmo|plugin.cma (-o plugin.c | --split DIR)\n\
+  \       c_of_ocaml [options] plugin.cmo|plugin.cma -o plugin.wasm\n\
   \       c_of_ocaml --runtime-files DIR"
 
 (* The C files of a split program, see [write_parts] *)
@@ -329,6 +330,21 @@ let compile
     | `Exe -> if dynlink then `Dynlink else `Program
     | `Cmo _ | `Cma _ -> `Plugin
   in
+  let wasm =
+    match output with
+    | `File f -> Filename.check_suffix f ".wasm"
+    | `Split _ -> false
+  in
+  if wasm
+  then (
+    if not (Poly.equal mode `Plugin)
+    then failwith "c_of_ocaml: only plugins (.cmo, .cma) can be compiled to wasm";
+    if word_size <> 32 then failwith "c_of_ocaml: the wasm backend is 32-bit";
+    if Ocaml_version.compare Ocaml_version.current [ 5; 0 ] < 0
+    then failwith "c_of_ocaml: the wasm backend needs OCaml 5";
+    if Option.is_some manifest_file
+    then failwith "c_of_ocaml: no manifest with the wasm backend");
+  let debug_info = if wasm then Some false else debug_info in
   (* Backtraces with locations by default when the bytecode has debug
      events (ocamlc -g) *)
   let debug_info =
@@ -455,6 +471,27 @@ let compile
   memory ();
   let t = Timer.make () in
   let p, closures = Closure_conversion.f optimized.program in
+  if wasm
+  then (
+    let code =
+      Lwasm_of_ocaml_compiler.Lw_generate.f
+        p
+        ~interfaces
+        ~global_flow_data
+        ~deadcode_sentinel:optimized.deadcode_sentinel
+        ~in_cps:optimized.in_cps
+        ~trampolined_calls:optimized.trampolined_calls
+        ~toplevel_chunk_size
+        closures
+    in
+    if times () then Format.eprintf "  code generation: %a@." Timer.print t;
+    match output with
+    | `File name ->
+        let oc = open_out_bin name in
+        output_string oc code;
+        close_out oc
+    | `Split _ -> assert false)
+  else
   let c =
     Generate.f
       p
@@ -517,7 +554,10 @@ let () =
   (* (an unknown name, an error of the command line) *)
   let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
   let spec =
-    [ "-o", Arg.String (fun s -> output_file := Some s), "FILE Write the C code to FILE"
+    [ ( "-o"
+      , Arg.String (fun s -> output_file := Some s)
+      , "FILE Write the C code to FILE (for a plugin, wasm code if FILE ends with \
+         .wasm)" )
     ; ( "--split"
       , Arg.String (fun s -> split_dir := Some s)
       , "DIR Write the C code to several files, which can be compiled separately: \
