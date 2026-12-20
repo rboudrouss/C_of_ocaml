@@ -268,6 +268,102 @@ let bigarray_access ctx traps name (args : arg list) (ba : Optimization_hint.Big
       slow_result
       slow_label )
 
+(* One-dimensional bigarrays of an unknown kind: a switch on the kind of
+   the bigarrays of C layout, which LLVM can move out of loops (the
+   structure of a bigarray does not change) *)
+let bigarray_generic_access ctx traps name (args : arg list) =
+  let b = ctx.b in
+  let get = Char.equal name.[8] 'g' in
+  let vals = List.map args ~f:(fun a -> a.get Val) in
+  let v = List.hd vals in
+  let field i =
+    ins
+      b
+      "getelementptr inbounds i8, ptr addrspace(1) %s, iW %d"
+      v
+      (word_size () * (1 + i))
+  in
+  let load i = ins b "load iW, ptr addrspace(1) %s, %s" (field i) tbaa_bigarray in
+  let data = ins b "load ptr, ptr addrspace(1) %s, %s" (field 0) tbaa_bigarray in
+  let i = untag b ((List.nth args 1).get Tag) in
+  let ok =
+    ins
+      b
+      "and i1 %s, %s"
+      (ins b "icmp eq iW %s, 1" (load 1))
+      (ins b "icmp ult iW %s, %s" i (load 4))
+  in
+  let kind = ins b "and iW %s, 511" (load 2) in
+  let dispatch = fresh_label b "B"
+  and slow = fresh_label b "B"
+  and join = fresh_label b "B" in
+  emitf b "br i1 %s, label %%%s, label %%%s, %s" ok dispatch slow likely;
+  let kinds =
+    [ 0, "float"; 1, "double"; 2, "i8"; 3, "i8"; 4, "i16"; 5, "i16"; 8, "iW"; 12, "i8" ]
+  in
+  let cases = List.map kinds ~f:(fun (k, t) -> k, t, fresh_label b "B") in
+  switch_to b dispatch;
+  emitf
+    b
+    "switch iW %s, label %%%s [ %s ]"
+    kind
+    slow
+    (String.concat
+       ~sep:" "
+       (List.map cases ~f:(fun (k, _, l) -> Printf.sprintf "iW %d, label %%%s" k l)));
+  let results =
+    List.map cases ~f:(fun (k, t, l) ->
+        switch_to b l;
+        let addr = ins b "getelementptr %s, ptr %s, iW %s" t data i in
+        let float = k <= 1 in
+        let signed = k = 2 || k = 4 || k = 8 in
+        let r =
+          if get
+          then
+            let x = ins b "load %s, ptr %s" t addr in
+            if float
+            then box_double ctx (if k = 0 then ins b "fpext float %s to double" x else x)
+            else
+              of_int
+                b
+                (tag_int
+                   b
+                   (if String.equal t "iW"
+                    then x
+                    else ins b "%s %s %s to iW" (if signed then "sext" else "zext") t x))
+          else
+            let y = List.nth vals 2 in
+            let x =
+              if float
+              then
+                let d = convert ctx ~from:Val ~into:Dbl y in
+                if k = 0 then ins b "fptrunc double %s to float" d else d
+              else
+                let u = untag b (to_int b y) in
+                if String.equal t "iW" then u else ins b "trunc iW %s to %s" u t
+            in
+            emitf b "store %s %s, ptr %s" t x addr;
+            val_unit
+        in
+        let l = current_label b in
+        emitf b "br label %%%s" join;
+        r, l)
+  in
+  switch_to b slow;
+  let res = ccall ctx traps name vals in
+  let slow_result = if get then res else val_unit in
+  let slow_label = current_label b in
+  emitf b "br label %%%s" join;
+  switch_to b join;
+  ( Val
+  , ins
+      b
+      "phi ptr addrspace(1) %s"
+      (String.concat
+         ~sep:", "
+         (List.map ((slow_result, slow_label) :: results) ~f:(fun (r, l) ->
+              Printf.sprintf "[ %s, %%%s ]" r l))) )
+
 (* The effect handlers of the runtime of llvm_of_ocaml (fiber.c is
    replaced) *)
 let fiber_primitives =
@@ -666,6 +762,8 @@ let primitive ctx traps name (args : arg list) : repr * string =
                 name
                 args
                 (Option.get (Typing.specialized_bigarray (List.hd args).typ))
+          | ("caml_ba_get_1" | "caml_ba_set_1"), _ ->
+              bigarray_generic_access ctx traps name args
           | ("caml_ba_dim_1" | "caml_ba_dim_2" | "caml_ba_dim_3"), 1 ->
               let d = Char.code name.[String.length name - 1] - Char.code '1' in
               let v = arg Val 0 in
