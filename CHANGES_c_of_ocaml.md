@@ -14,6 +14,8 @@
   (2.8 times faster).
 - The float read from an array of unknown kind is boxed inline, not by a
   call to `caml_copy_double`.
+- Fix: the dead code elimination of js_of_ocaml removed a
+  `caml_update_dummy` whose result was used ("unbound variable").
 - Fix: with OCaml 5.5, the write barrier of the compiled code darkened
   the overwritten value while the major GC was sweeping, before it marks,
   which corrupted the heap (a `Hashtbl` of 300 000 entries crashed or lost
