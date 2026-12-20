@@ -256,7 +256,9 @@ ok:
   store iW %hd, ptr %p, !tbaa !4
   %pi = ptrtoint ptr %p to iW
   %vi = add iW %pi, $WS
-  %v = inttoptr iW %vi to ptr addrspace(1)
+  %v0 = inttoptr iW %vi to ptr addrspace(1)
+  ; opaque: LLVM would compare the address of the block before a GC moves it
+  %v = call ptr addrspace(1) asm "", "=r,0"(ptr addrspace(1) %v0) #3
   ret ptr addrspace(1) %v
 }
 
