@@ -314,7 +314,8 @@ entry:
 define internal void @camll_modify_field(ptr addrspace(1) %fp, ptr addrspace(1) %v) #2 {
 entry:
   %vi = ptrtoint ptr addrspace(1) %v to iW
-  %old = load iW, ptr addrspace(1) %fp
+  %oldv = load ptr addrspace(1), ptr addrspace(1) %fp
+  %old = ptrtoint ptr addrspace(1) %oldv to iW
   %both = and iW %vi, %old
   %li = and iW %both, 1
   %ints = icmp ne iW %li, 0
