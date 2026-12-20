@@ -16,8 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
-
 (* The target of the generated code *)
 
 (* No assumption on the architecture: the runtime finds the frames with the
@@ -45,7 +43,14 @@ type tls =
 
 let tls = ref Direct
 
-let tls_variables = [ "caml_state"; "camll_running"; "camll_stack_limit"; "camll_args"; "camll_msg"; "camll_msg_n" ]
+let tls_variables =
+  [ "caml_state"
+  ; "camll_running"
+  ; "camll_stack_limit"
+  ; "camll_args"
+  ; "camll_msg"
+  ; "camll_msg_n"
+  ]
 
 (* The size of a word (of a value) in bytes; the generated code names the
    integers of this size [iW] (see [Ll_generate]) *)
