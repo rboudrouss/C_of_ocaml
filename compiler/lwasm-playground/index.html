@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OCaml to wasm in the browser</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  textarea { width: 100%; height: 16rem; font-family: ui-monospace, monospace; font-size: 0.9rem; }
+  pre { background: #f4f4f4; padding: 0.75rem; min-height: 6rem; white-space: pre-wrap; }
+  #status { color: #555; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>OCaml → wasm, in the browser</h1>
+<p>Each snippet is compiled by <code>ocamlc</code> (compiler-libs) to a <code>.cmo</code>,
+then by c_of_ocaml's wasm backend to a side module, which is loaded into this page's
+program (compiled by ocaml-emcc) and run. Snippet <i>n</i> can use the modules
+<code>Snippet1</code> … <code>Snippet(n-1)</code>.</p>
+<textarea id="src" spellcheck="false">let rec fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
+
+let () = Printf.printf "fib 30 = %d\n" (fib 30)
+</textarea>
+<p><button id="run" disabled>Compile and run</button> <span id="status">loading…</span></p>
+<pre id="out"></pre>
+<script>
+(() => {
+  const out = document.getElementById('out');
+  const line = (s, cls) => {
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = s + '\n';
+    out.appendChild(span);
+  };
+  window.addEventListener('error', (e) => line(String(e.message), 'err'));
+  window.addEventListener('unhandledrejection', (e) => line(String(e.reason), 'err'));
+  window.Module = {
+    print: (s) => line(s),
+    printErr: (s) => line(s, 'err'),
+    postRun: [() => {
+      document.getElementById('status').textContent = 'ready';
+      document.getElementById('run').disabled = false;
+    }],
+  };
+  document.getElementById('run').onclick = () => {
+    out.textContent = '';
+    const r = lwasmPlayground.run(document.getElementById('src').value);
+    if (r.log) line(r.log, r.ok ? '' : 'err');
+    const f = (k) => (r[k] === undefined ? '-' : r[k].toFixed(1) + ' ms');
+    document.getElementById('status').textContent =
+      `${r.unit}: ocamlc ${f('ocamlc')}, c_of_ocaml ${f('lwasm')}, ` +
+      `load+run ${f('run')}` + (r.size ? `, ${r.size} bytes of wasm` : '');
+  };
+})();
+</script>
+<script src="playground.js"></script>
+</body>
+</html>
