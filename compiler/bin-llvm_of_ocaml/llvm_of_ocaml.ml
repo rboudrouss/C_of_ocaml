@@ -16,7 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
 (* llvm_of_ocaml: compiles an OCaml bytecode executable to native code
    through LLVM *)
 
@@ -160,7 +159,6 @@ let register_primitives () =
   List.iter ~f:(fun name -> Primitive.register name `Pure None None) pure_primitives;
   List.iter ~f:(fun name -> Primitive.register name `Mutable None None) mutable_primitives
 
-
 (* The sections of a bytecode executable *)
 let read_sections ic =
   let len = in_channel_length ic in
@@ -187,7 +185,8 @@ let read_sections ic =
 let section name sections =
   List.find_map sections ~f:(fun (n, s) -> if String.equal n name then Some s else None)
 
-let split_nul s = List.filter (String.split_on_char ~sep:'\000' s) ~f:(fun s -> not (String.equal s ""))
+let split_nul s =
+  List.filter (String.split_on_char ~sep:'\000' s) ~f:(fun s -> not (String.equal s ""))
 
 let run cmd =
   if Option.is_some (Sys.getenv_opt "LLVM_OF_OCAML_VERBOSE") then prerr_endline cmd;
@@ -219,8 +218,13 @@ let run_parallel cmds =
   let pids =
     List.map cmds ~f:(fun cmd ->
         if verbose then prerr_endline cmd;
-        Unix.create_process "/bin/sh" [| "/bin/sh"; "-c"; cmd |] Unix.stdin Unix.stdout Unix.stderr,
-        cmd)
+        ( Unix.create_process
+            "/bin/sh"
+            [| "/bin/sh"; "-c"; cmd |]
+            Unix.stdin
+            Unix.stdout
+            Unix.stderr
+        , cmd ))
   in
   List.iter pids ~f:(fun (pid, cmd) ->
       match Unix.waitpid [] pid with
@@ -233,7 +237,9 @@ let stub_libraries ~ocaml_lib sections =
   (* The library of OCaml (of the target), then the search path of ocamlrun *)
   let env =
     match Sys.getenv_opt "CAML_LD_LIBRARY_PATH" with
-    | Some p -> List.filter (String.split_on_char ~sep:':' p) ~f:(fun d -> not (String.equal d ""))
+    | Some p ->
+        List.filter (String.split_on_char ~sep:':' p) ~f:(fun d ->
+            not (String.equal d ""))
     | None -> []
   in
   let ld_conf =
@@ -287,7 +293,8 @@ let stub_libraries ~ocaml_lib sections =
           in
           let base = strip "-l" (strip "-" (strip ":" base)) in
           let base =
-            if String.length base > 3 && String.equal (String.sub base ~pos:0 ~len:3) "dll"
+            if
+              String.length base > 3 && String.equal (String.sub base ~pos:0 ~len:3) "dll"
             then String.sub base ~pos:3 ~len:(String.length base - 3)
             else base
           in
@@ -297,8 +304,7 @@ let stub_libraries ~ocaml_lib sections =
           with
           | Some d -> Filename.concat d lib
           | None ->
-              failwith
-                (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
+              failwith (Printf.sprintf "llvm_of_ocaml: cannot find %s for %s" lib dll))
 
 (* The configuration of the OCaml compiler in PATH (ocamlc -config) *)
 let ocaml_config () =
@@ -392,7 +398,7 @@ let mark_tail_calls ll =
           let i =
             match Str.search_forward (Str.regexp ")[^)]*, ![a-z]") l 0 with
             | exception Not_found -> String.length l
-            | i -> String.index_from l i ',' 
+            | i -> String.index_from l i ','
           in
           Buffer.add_string b (String.sub l ~pos:0 ~len:i);
           Buffer.add_string b " \"gc-leaf-function\"";
@@ -411,15 +417,21 @@ let command_output cmd =
 let clang_datalayout cc target_flags =
   let ic =
     Unix.open_process_in
-      (Printf.sprintf "%s %s -x c -S -emit-llvm -o - /dev/null 2>/dev/null" cc target_flags)
+      (Printf.sprintf
+         "%s %s -x c -S -emit-llvm -o - /dev/null 2>/dev/null"
+         cc
+         target_flags)
   in
   let rec find () =
     match input_line ic with
-    | exception End_of_file -> failwith "llvm_of_ocaml: cannot find the data layout of the target"
+    | exception End_of_file ->
+        failwith "llvm_of_ocaml: cannot find the data layout of the target"
     | l -> (
         match String.index_opt l '"' with
-        | Some i when String.length l > 17 && String.equal (String.sub l ~pos:0 ~len:17) "target datalayout"
-          -> String.sub l ~pos:(i + 1) ~len:(String.rindex l '"' - i - 1)
+        | Some i
+          when String.length l > 17
+               && String.equal (String.sub l ~pos:0 ~len:17) "target datalayout" ->
+            String.sub l ~pos:(i + 1) ~len:(String.rindex l '"' - i - 1)
         | _ -> find ())
   in
   let d = find () in
@@ -436,9 +448,15 @@ let makefile_config dir name =
         match input_line ic with
         | exception End_of_file -> None
         | l ->
-            if String.length l >= String.length prefix
-               && String.equal (String.sub l ~pos:0 ~len:(String.length prefix)) prefix
-            then Some (String.sub l ~pos:(String.length prefix) ~len:(String.length l - String.length prefix))
+            if
+              String.length l >= String.length prefix
+              && String.equal (String.sub l ~pos:0 ~len:(String.length prefix)) prefix
+            then
+              Some
+                (String.sub
+                   l
+                   ~pos:(String.length prefix)
+                   ~len:(String.length l - String.length prefix))
             else find ()
       in
       let r = find () in
@@ -447,7 +465,9 @@ let makefile_config dir name =
 
 (* llvm-objcopy knows all the targets of LLVM *)
 let objcopy =
-  if Sys.command "command -v llvm-objcopy > /dev/null 2>&1" = 0 then "llvm-objcopy" else "objcopy"
+  if Sys.command "command -v llvm-objcopy > /dev/null 2>&1" = 0
+  then "llvm-objcopy"
+  else "objcopy"
 
 let write_file name s =
   let oc = open_out_bin name in
@@ -490,7 +510,9 @@ let () =
     ; "--llc", Arg.Set_string llc, "LLC The LLVM compiler (default llc)"
     ; "-j", Arg.Set_int jobs, "N Compile N parts of a large program in parallel"
     ; "-cclib", Arg.String (fun s -> cclibs := s :: !cclibs), "OPT Pass OPT to the linker"
-    ; "-ccopt", Arg.String (fun s -> ccopts := s :: !ccopts), "OPT Pass OPT to the C compiler"
+    ; ( "-ccopt"
+      , Arg.String (fun s -> ccopts := s :: !ccopts)
+      , "OPT Pass OPT to the C compiler" )
     ; ( "--runtime-object"
       , Arg.String (fun s -> runtime_object := Some s)
       , "FILE The runtime support, already compiled (from camll_runtime.c)" )
@@ -501,15 +523,19 @@ let () =
                 write_file (Filename.concat d name) contents);
             exit 0)
       , "DIR Write the C runtime support to DIR and exit" )
-    ; "--keep", Arg.String (fun s -> keep := Some s), "DIR Keep the intermediate files in DIR"
+    ; ( "--keep"
+      , Arg.String (fun s -> keep := Some s)
+      , "DIR Keep the intermediate files in DIR" )
     ; ( "--portable"
       , Arg.Set Ll_target.portable
-      , " No assumption on the architecture: the frames are found with the unwind tables, \
-         the fibers switched with ucontext" )
+      , " No assumption on the architecture: the frames are found with the unwind \
+         tables, the fibers switched with ucontext" )
     ; ( "--target"
       , Arg.String (fun s -> target := Some s)
       , "TRIPLE Compile for TRIPLE (implies --portable, unless x86_64 or i686)" )
-    ; "--sysroot", Arg.String (fun s -> sysroot := Some s), "DIR The system root of the target"
+    ; ( "--sysroot"
+      , Arg.String (fun s -> sysroot := Some s)
+      , "DIR The system root of the target" )
     ; ( "--target-lib"
       , Arg.String (fun s -> target_lib := Some s)
       , "DIR The library of OCaml compiled for the target (caml/, libcamlrun.a, \
@@ -521,7 +547,9 @@ let () =
             | Some i ->
                 let name = String.sub s ~pos:0 ~len:i in
                 if String.equal name "trivial-function-size" then trivial_size_set := true;
-                Config.Param.set name (String.sub s ~pos:(i + 1) ~len:(String.length s - i - 1))
+                Config.Param.set
+                  name
+                  (String.sub s ~pos:(i + 1) ~len:(String.length s - i - 1))
             | None -> raise (Arg.Bad "--set: expected NAME=VALUE"))
       , "NAME=VALUE Set the parameter NAME of the optimizations" )
     ; "--debug", Arg.String Debug.enable, "NAME Enable the debug output NAME"
@@ -605,11 +633,14 @@ let () =
               write_file (file name) contents);
           let ocaml_lib, c_libraries =
             match !target_lib with
-            | Some d -> d, Option.value ~default:"-lm -lpthread" (makefile_config d "BYTECCLIBS")
+            | Some d ->
+                d, Option.value ~default:"-lm -lpthread" (makefile_config d "BYTECCLIBS")
             | None ->
                 let config = ocaml_config () in
                 ( Option.get (section "standard_library" config)
-                , Option.value ~default:"-lm -lpthread" (section "bytecomp_c_libraries" config) )
+                , Option.value
+                    ~default:"-lm -lpthread"
+                    (section "bytecomp_c_libraries" config) )
           in
           let portable = !Ll_target.portable in
           let t = Timer.make () in
@@ -620,10 +651,14 @@ let () =
                !level
                (quote (file "program.ll"))
                (quote (file "program.opt.ll")));
-          write_file (file "program.tail.ll") (mark_tail_calls (read_file (file "program.opt.ll")));
+          write_file
+            (file "program.tail.ll")
+            (mark_tail_calls (read_file (file "program.opt.ll")));
           run
             (Printf.sprintf
-               "%s -passes='always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine<no-verify-fixpoint>,simplifycfg)' %s -o %s"
+               "%s \
+                -passes='always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),rewrite-statepoints-for-gc,function(slp-vectorizer,instcombine<no-verify-fixpoint>,simplifycfg)' \
+                %s -o %s"
                !opt
                (quote (file "program.tail.ll"))
                (quote (file "program.bc")));
@@ -652,12 +687,11 @@ let () =
               (String.concat
                  ~sep:" "
                  ((match !target with
-                  | Some t -> [ "-mtriple=" ^ quote t ]
-                  | None -> [])
-                 @
+                    | Some t -> [ "-mtriple=" ^ quote t ]
+                    | None -> [])
                  (* The unwind tables of LLVM are wrong where the prologue is
                     not at the start *)
-                 (if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else [])
+                 @ (if arch "aarch64\\|arm64" then [ "-enable-shrink-wrap=false" ] else [])
                  @
                  (* The arguments of the C functions on the stack are stored
                     in the frame, not pushed after [last_sp] was saved *)
@@ -669,7 +703,8 @@ let () =
           (* The stack maps, in a section whose bounds the linker gives *)
           let rename o =
             Printf.sprintf
-              "%s --rename-section .llvm_stackmaps=camll_stackmaps,alloc,load,%sdata,contents %s"
+              "%s --rename-section \
+               .llvm_stackmaps=camll_stackmaps,alloc,load,%sdata,contents %s"
               objcopy
               (if portable then "" else "readonly,")
               (quote o)
@@ -691,11 +726,17 @@ let () =
                written as two words *)
             run_parallel
               (List.map parts ~f:(fun f ->
-                   Printf.sprintf "%s %s -filetype=asm %s -o %s" !llc llc_flags (quote f) (quote (f ^ ".s"))));
+                   Printf.sprintf
+                     "%s %s -filetype=asm %s -o %s"
+                     !llc
+                     llc_flags
+                     (quote f)
+                     (quote (f ^ ".s"))));
             List.iter parts ~f:(fun f ->
                 let s =
                   Str.global_replace
-                    (Str.regexp "^\\([ \t]*\\)\\.quad[ \t]+\\([A-Za-z_.$][A-Za-z0-9_.$@]*\\)$")
+                    (Str.regexp
+                       "^\\([ \t]*\\)\\.quad[ \t]+\\([A-Za-z_.$][A-Za-z0-9_.$@]*\\)$")
                     "\\1.long \\2\n\\1.long 0"
                     (read_file (f ^ ".s"))
                 in
@@ -703,7 +744,11 @@ let () =
                    of the same encoding as the 32-bit ones *)
                 let s =
                   if arch "i[3-6]86"
-                  then Str.global_replace (Str.regexp "^\\([ \t]*\\)callq\\([ \t]\\)") "\\1calll\\2" s
+                  then
+                    Str.global_replace
+                      (Str.regexp "^\\([ \t]*\\)callq\\([ \t]\\)")
+                      "\\1calll\\2"
+                      s
                   else s
                 in
                 write_file (f ^ ".s") s);
@@ -740,8 +785,7 @@ let () =
                !cc
                target_flags
                (if portable
-                then
-                  "-Wl,--wrap=caml_thread_yield,--wrap=caml_thread_initialize"
+                then "-Wl,--wrap=caml_thread_yield,--wrap=caml_thread_initialize"
                 else "-no-pie")
                (quote output)
                (String.concat ~sep:" " (List.map objects ~f:quote))
