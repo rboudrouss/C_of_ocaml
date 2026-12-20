@@ -26,22 +26,40 @@ open! C_translate
 open! C_frame
 open! C_summary
 
-let translate_function
+type analysis =
+  { ctx : fctx
+  ; pcs : Addr.t list
+  ; locals : Var.t list
+  ; live_in : Var.Set.t Addr.Hashtbl.t
+  ; entry_poll : bool
+  ; loop_polls : Addr.Set.t
+  ; loop_entries : Addr.Set.t
+  ; frame_size : int
+  ; initialized : int
+  ; recursive_calls : int
+  ; restartable : bool option
+  ; block_dirty_in : Addr.t -> IntSet.t
+  ; add_slot : Var.t -> IntSet.t -> IntSet.t
+  ; through_gc_point : IntSet.t -> Var.Set.t -> IntSet.t * IntSet.t
+  ; live_after_body : live_end:Var.Set.t -> instr array -> Var.Set.t array
+  ; gc_live_at : Var.Set.t array -> [ `Alloc | `Call ] -> int -> instr -> Var.Set.t
+  }
+
+let analyze
     out
     facts
     global_flow_info
     blocks
     closures
     ~fn
-    ~name
     ~params
     ~param_reprs
     ~env
     ~static_env
     ~source_name
     ~raises
+    ?ret
     (pc, args) =
-  out.refs <- Var.Set.empty;
   let ctx =
     { out
     ; facts
@@ -63,9 +81,10 @@ let translate_function
     ; source_name
     ; raises
     ; ret =
-        (match fn with
-        | Some f -> Var.Hashtbl.find out.fun_returns f
-        | None -> Value)
+        (match ret, fn with
+        | Some r, _ -> r
+        | None, Some f -> Var.Hashtbl.find out.fun_returns f
+        | None, None -> Value)
     ; framed = false
     ; framed_blocks = None
     ; frame_push = ""
@@ -166,85 +185,7 @@ let translate_function
         uses_slots (use ctx x Var.Set.empty) || Array.exists conts ~f:cont_needs
     | Pushtrap _ -> true
   in
-  let overflow_return =
-    if ctx.raises
-    then "return camlc_stack_overflow();"
-    else "camlc_fatal_stack_overflow();"
-  in
-  let segment_label = ref false in
-  let segment_stmt () =
-    match fn with
-    | Some f
-      when Var.Set.mem f out.cps_fallback
-           && repr_equal ctx.ret Value
-           && List.for_all (Var.Hashtbl.find out.fun_reprs f) ~f:(fun r ->
-               repr_equal r Value) ->
-        (* With --cps-stack, the call goes on in the CPS version of the
-           function (see [camlc_cps_stack]) *)
-        let args =
-          List.mapi params ~f:(fun i x ->
-              if Var.Hashtbl.mem ctx.slots x
-              then Printf.sprintf "a%d" i
-              else local_name ctx x)
-        in
-        let helper = Printf.sprintf "camlc_c_%d" (List.length args) in
-        String.Hashtbl.replace out.segment_thunks helper ();
-        Printf.sprintf
-          "if (fp < camlc_stack_limit) %s %s"
-          overflow_return
-          (let call =
-             Printf.sprintf
-               "%s(%s)"
-               helper
-               (String.concat ~sep:", " (as_value ctx f :: args))
-           in
-           if ctx.raises
-           then Printf.sprintf "return %s;" call
-           else Printf.sprintf "return camlc_cps_stack_noexc(%s);" call)
-    | Some f ->
-        let reprs = Var.Hashtbl.find out.fun_reprs f in
-        let args =
-          List.mapi params ~f:(fun i x ->
-              let r = List.nth reprs i in
-              ( r
-              , if Var.Hashtbl.mem ctx.slots x
-                then Printf.sprintf "a%d" i
-                else local_name ctx x ))
-          @ if List.is_empty env then [] else [ Value, "env" ]
-        in
-        let thunk =
-          Printf.sprintf
-            "camlc_s_%c_%s"
-            (repr_letter ctx.ret)
-            (String.concat
-               ~sep:""
-               (List.map args ~f:(fun (r, _) -> String.make 1 (repr_letter r))))
-        in
-        String.Hashtbl.replace out.segment_thunks thunk ();
-        Printf.sprintf
-          "if (fp < camlc_stack_limit) %s return %s(%s);"
-          overflow_return
-          thunk
-          (String.concat
-             ~sep:", "
-             (Printf.sprintf "(void *)%s" (fun_name out f)
-             :: "FRAME_SIZE"
-             :: List.map args ~f:snd))
-    | None -> overflow_return
-  in
-  (* When the frame would go below [camlc_segment_limit] but not below
-     [camlc_stack_limit], the function is called again on a new segment
-     of the stack of the wasm engine (see [camlc_segment]), through the
-     thunk of its signature ([camlc_s_...], defined by [declare_symbols]),
-     if nothing was done since its start (out of line, at label [S]);
-     else it goes on on the current segment *)
-  let frame_check ~restartable =
-    if restartable && Option.is_some fn && recursive_calls > 0
-    then (
-      segment_label := true;
-      "if (CAMLC_UNLIKELY(fp < camlc_segment_limit)) goto S;")
-    else Printf.sprintf "if (CAMLC_UNLIKELY(fp < camlc_stack_limit)) %s" overflow_return
-  in
+  let restartable = ref None in
   if
     frame_size > 0
     && initialized = 0
@@ -296,7 +237,7 @@ let translate_function
                 reaches := Addr.Set.add pc !reaches;
                 changed := true))
       done;
-      let restartable =
+      let r =
         List.for_all pcs ~f:(fun pc ->
             Addr.Set.mem pc !framed
             || (not (Addr.Set.mem pc !reaches))
@@ -307,14 +248,7 @@ let translate_function
                 | Assign _ | Set_field _ | Offset_ref _ | Array_set _ -> false))
       in
       ctx.framed_blocks <- Some !framed;
-      ctx.frame_push <-
-        String.concat
-          ~sep:" "
-          [ "fp = camlc_sp - FRAME_SIZE;"
-          ; frame_check ~restartable
-          ; "camlc_sp = fp;"
-          ; "for (int i = 0; i < FRAME_SIZE; i++) fp[i] = Val_unit;"
-          ]));
+      restartable := Some r));
   ctx.framed <- frame_size > 0 && Option.is_none ctx.framed_blocks;
   (* The slots of the frame holding a value no longer live are cleared
      before the points where the GC may run, which would otherwise keep the
@@ -442,6 +376,160 @@ let translate_function
                succ c2
            | Switch (_, a) -> Array.iter a ~f:succ))
    done);
+  { ctx
+  ; pcs
+  ; locals = List.rev !locals
+  ; live_in
+  ; entry_poll
+  ; loop_polls
+  ; loop_entries
+  ; frame_size
+  ; initialized
+  ; recursive_calls
+  ; restartable = !restartable
+  ; block_dirty_in
+  ; add_slot
+  ; through_gc_point
+  ; live_after_body
+  ; gc_live_at
+  }
+
+let translate_function
+    out
+    facts
+    global_flow_info
+    blocks
+    closures
+    ~fn
+    ~name
+    ~params
+    ~param_reprs
+    ~env
+    ~static_env
+    ~source_name
+    ~raises
+    (pc, args) =
+  out.refs <- Var.Set.empty;
+  let { ctx
+      ; pcs
+      ; locals
+      ; live_in
+      ; entry_poll
+      ; loop_polls
+      ; loop_entries
+      ; frame_size
+      ; initialized
+      ; recursive_calls
+      ; restartable
+      ; block_dirty_in
+      ; add_slot
+      ; through_gc_point
+      ; live_after_body
+      ; gc_live_at
+      } =
+    analyze
+      out
+      facts
+      global_flow_info
+      blocks
+      closures
+      ~fn
+      ~params
+      ~param_reprs
+      ~env
+      ~static_env
+      ~source_name
+      ~raises
+      (pc, args)
+  in
+  let overflow_return =
+    if ctx.raises
+    then "return camlc_stack_overflow();"
+    else "camlc_fatal_stack_overflow();"
+  in
+  let segment_label = ref false in
+  let segment_stmt () =
+    match fn with
+    | Some f
+      when Var.Set.mem f out.cps_fallback
+           && repr_equal ctx.ret Value
+           && List.for_all (Var.Hashtbl.find out.fun_reprs f) ~f:(fun r ->
+               repr_equal r Value) ->
+        (* With --cps-stack, the call goes on in the CPS version of the
+           function (see [camlc_cps_stack]) *)
+        let args =
+          List.mapi params ~f:(fun i x ->
+              if Var.Hashtbl.mem ctx.slots x
+              then Printf.sprintf "a%d" i
+              else local_name ctx x)
+        in
+        let helper = Printf.sprintf "camlc_c_%d" (List.length args) in
+        String.Hashtbl.replace out.segment_thunks helper ();
+        Printf.sprintf
+          "if (fp < camlc_stack_limit) %s %s"
+          overflow_return
+          (let call =
+             Printf.sprintf
+               "%s(%s)"
+               helper
+               (String.concat ~sep:", " (as_value ctx f :: args))
+           in
+           if ctx.raises
+           then Printf.sprintf "return %s;" call
+           else Printf.sprintf "return camlc_cps_stack_noexc(%s);" call)
+    | Some f ->
+        let reprs = Var.Hashtbl.find out.fun_reprs f in
+        let args =
+          List.mapi params ~f:(fun i x ->
+              let r = List.nth reprs i in
+              ( r
+              , if Var.Hashtbl.mem ctx.slots x
+                then Printf.sprintf "a%d" i
+                else local_name ctx x ))
+          @ if List.is_empty env then [] else [ Value, "env" ]
+        in
+        let thunk =
+          Printf.sprintf
+            "camlc_s_%c_%s"
+            (repr_letter ctx.ret)
+            (String.concat
+               ~sep:""
+               (List.map args ~f:(fun (r, _) -> String.make 1 (repr_letter r))))
+        in
+        String.Hashtbl.replace out.segment_thunks thunk ();
+        Printf.sprintf
+          "if (fp < camlc_stack_limit) %s return %s(%s);"
+          overflow_return
+          thunk
+          (String.concat
+             ~sep:", "
+             (Printf.sprintf "(void *)%s" (fun_name out f)
+             :: "FRAME_SIZE"
+             :: List.map args ~f:snd))
+    | None -> overflow_return
+  in
+  (* When the frame would go below [camlc_segment_limit] but not below
+     [camlc_stack_limit], the function is called again on a new segment
+     of the stack of the wasm engine (see [camlc_segment]), through the
+     thunk of its signature ([camlc_s_...], defined by [declare_symbols]),
+     if nothing was done since its start (out of line, at label [S]);
+     else it goes on on the current segment *)
+  let frame_check ~restartable =
+    if restartable && Option.is_some fn && recursive_calls > 0
+    then (
+      segment_label := true;
+      "if (CAMLC_UNLIKELY(fp < camlc_segment_limit)) goto S;")
+    else Printf.sprintf "if (CAMLC_UNLIKELY(fp < camlc_stack_limit)) %s" overflow_return
+  in
+  Option.iter restartable ~f:(fun restartable ->
+      ctx.frame_push <-
+        String.concat
+          ~sep:" "
+          [ "fp = camlc_sp - FRAME_SIZE;"
+          ; frame_check ~restartable
+          ; "camlc_sp = fp;"
+          ; "for (int i = 0; i < FRAME_SIZE; i++) fp[i] = Val_unit;"
+          ]);
   let clear_slots d =
     if not (IntSet.is_empty d)
     then
@@ -555,7 +643,7 @@ let translate_function
           | Return _ | Raise _ | Stop | Branch _ | Cond _ | Switch _ | Poptrap _ -> ()));
   let param_set = Var.Set.of_list params in
   let decls =
-    List.filter_map (List.rev !locals) ~f:(fun x ->
+    List.filter_map locals ~f:(fun x ->
         if Var.Set.mem x param_set && not (Var.Hashtbl.mem ctx.slots x)
         then None
         else Some (var_repr ctx x, local_name ctx x))

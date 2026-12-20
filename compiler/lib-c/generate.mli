@@ -63,3 +63,33 @@ val f :
     and [trampolined_calls] those which may bounce (see {!Effects.f}). The
     toplevel code is split into functions of about [toplevel_chunk_size]
     instructions (default 2000, 0 for a single function). *)
+
+type prepared =
+  { out : C_output.output
+  ; facts : C_facts.facts
+  ; global_flow_info : Global_flow.info
+  ; closures : Closure_conversion.closure Code.Var.Map.t
+  ; globals : string Code.Var.Hashtbl.t
+  ; global_list : Code.Var.t list
+  ; constants : Code.constant Code.Var.Hashtbl.t
+  ; functions :
+      (Code.Var.t * Code.Var.t list * Code.cont * (Code.Var.t * C_translate.location) list * bool)
+      list
+  ; functions_max_arity : int
+  ; data_refs : Code.Var.Set.t
+  }
+
+val prepare :
+     Code.program
+  -> mode:mode
+  -> global_flow_data:Global_flow.state * Global_flow.info
+  -> deadcode_sentinel:Code.Var.t
+  -> debug_info:bool
+  -> in_cps:Effects.in_cps
+  -> trampolined_calls:Effects.trampolined_calls
+  -> ?part_size:int
+  -> Closure_conversion.closure Code.Var.Map.t
+  -> prepared
+(** The analyses of {!f}, for other backends *)
+
+val units : Code.program -> string list * string list

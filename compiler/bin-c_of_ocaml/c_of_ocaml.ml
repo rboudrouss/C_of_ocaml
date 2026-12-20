@@ -45,6 +45,7 @@ let usage =
   "Usage: c_of_ocaml [options] program.bc -o program.c\n\
   \       c_of_ocaml [options] program.bc --split DIR\n\
   \       c_of_ocaml [options] plugin.cmo|plugin.cma (-o plugin.c | --split DIR)\n\
+  \       c_of_ocaml [options] (program.bc|plugin.cmo|plugin.cma) -o out.wasm\n\
   \       c_of_ocaml --runtime-files DIR"
 
 (* The C files of a split program, see [write_parts] *)
@@ -131,143 +132,6 @@ let write_runtime_files dir =
       output_string oc contents;
       close_out oc)
 
-(* The primitives without side effects which cannot raise. We do not use
-   the purity declared by the JavaScript runtime: some of its primitives
-   cannot raise, while their C version can. The other primitives are
-   assumed to have side effects and to raise. *)
-let pure_primitives =
-  [ "%int_add"
-  ; "%int_sub"
-  ; "%int_mul"
-  ; "%int_neg"
-  ; "%int_and"
-  ; "%int_or"
-  ; "%int_xor"
-  ; "%int_lsl"
-  ; "%int_lsr"
-  ; "%int_asr"
-  ; "%direct_obj_tag"
-  ; "caml_int_compare"
-  ; "caml_bswap16"
-  ; "caml_string_compare"
-  ; "caml_string_equal"
-  ; "caml_string_notequal"
-  ; "caml_string_lessthan"
-  ; "caml_string_lessequal"
-  ; "caml_string_greaterthan"
-  ; "caml_string_greaterequal"
-  ; "caml_ml_string_length"
-  ; "caml_ml_bytes_length"
-  ; "caml_string_unsafe_get"
-  ; "caml_string_concat"
-  ; "caml_bytes_of_string"
-  ; "caml_string_of_bytes"
-  ; "caml_obj_tag"
-  ; "caml_hash"
-  ; "caml_lazy_make_forward"
-  ; "caml_sys_const_backend_type"
-  ; "caml_sys_const_big_endian"
-  ; "caml_sys_const_int_size"
-  ; "caml_sys_const_max_wosize"
-  ; "caml_sys_const_ostype_cygwin"
-  ; "caml_sys_const_ostype_unix"
-  ; "caml_sys_const_ostype_win32"
-  ; "caml_sys_const_word_size"
-  ; "caml_sys_const_naked_pointers_checked"
-  ; "caml_sys_const_runtime5"
-  ]
-  @ List.map
-      ~f:(fun f -> "caml_" ^ f ^ "_float")
-      [ "add"
-      ; "sub"
-      ; "mul"
-      ; "div"
-      ; "neg"
-      ; "abs"
-      ; "sqrt"
-      ; "cbrt"
-      ; "exp"
-      ; "exp2"
-      ; "expm1"
-      ; "log"
-      ; "log10"
-      ; "log1p"
-      ; "log2"
-      ; "sin"
-      ; "cos"
-      ; "tan"
-      ; "asin"
-      ; "acos"
-      ; "atan"
-      ; "atan2"
-      ; "sinh"
-      ; "cosh"
-      ; "tanh"
-      ; "asinh"
-      ; "acosh"
-      ; "atanh"
-      ; "erf"
-      ; "erfc"
-      ; "floor"
-      ; "ceil"
-      ; "trunc"
-      ; "round"
-      ; "fmod"
-      ; "power"
-      ; "hypot"
-      ; "copysign"
-      ; "ldexp"
-      ; "frexp"
-      ; "modf"
-      ; "nextafter"
-      ; "fma"
-      ; "signbit"
-      ; "classify"
-      ; "eq"
-      ; "neq"
-      ; "lt"
-      ; "le"
-      ; "gt"
-      ; "ge"
-      ]
-  @ [ "caml_float_of_int"; "caml_int_of_float"; "caml_float_compare" ]
-  @ List.concat_map
-      ~f:(fun t ->
-        List.map
-          ~f:(fun f -> Printf.sprintf "caml_%s_%s" t f)
-          [ "add"
-          ; "sub"
-          ; "mul"
-          ; "neg"
-          ; "and"
-          ; "or"
-          ; "xor"
-          ; "shift_left"
-          ; "shift_right"
-          ; "shift_right_unsigned"
-          ; "of_int"
-          ; "to_int"
-          ; "of_float"
-          ; "to_float"
-          ; "of_int32"
-          ; "to_int32"
-          ; "of_nativeint"
-          ; "to_nativeint"
-          ; "bits_of_float"
-          ; "float_of_bits"
-          ; "compare"
-          ; "bswap"
-          ])
-      [ "int64"; "int32"; "nativeint" ]
-
-(* Primitives without side effects reading mutable data *)
-let mutable_primitives =
-  [ "caml_bytes_unsafe_get"; "caml_array_unsafe_get"; "caml_floatarray_unsafe_get" ]
-
-let register_primitives () =
-  List.iter ~f:(fun name -> Primitive.register name `Pure None None) pure_primitives;
-  List.iter ~f:(fun name -> Primitive.register name `Mutable None None) mutable_primitives
-
 let uses_primitive (p : Code.program) prim =
   Code.Addr.Map.fold
     (fun _ (block : Code.block) acc ->
@@ -322,6 +186,39 @@ let compile
     ~output
     ~manifest_file
     ~toplevel_chunk_size =
+  let wasm =
+    match output with
+    | `File f -> Filename.check_suffix f ".wasm"
+    | `Split _ -> false
+  in
+  if wasm
+  then (
+    if dynlink then failwith "c_of_ocaml: no --dynlink with the wasm backend";
+    if word_size <> 32 then failwith "c_of_ocaml: the wasm backend is 32-bit";
+    if Option.is_some manifest_file
+    then failwith "c_of_ocaml: no manifest with the wasm backend";
+    let effects =
+      match effects with
+      | Some ((`Disabled | `Double_translation) as e) -> Some e
+      | Some (`Cps | `Jspi | `Native) ->
+          failwith "c_of_ocaml: the wasm backend supports double translation only"
+      | None -> None
+    in
+    Config.Flag.enable "inline-small";
+    let code =
+      Lwasm_of_ocaml_compiler.Lw_compile.file
+        ~profile
+        ~toplevel_chunk_size
+        ?effects
+        input_file
+    in
+    match output with
+    | `File name ->
+        let oc = open_out_bin name in
+        output_string oc code;
+        close_out oc
+    | `Split _ -> assert false)
+  else
   let ic = open_in_bin input_file in
   let input = Parse_bytecode.from_channel ic in
   let mode =
@@ -378,23 +275,7 @@ let compile
       | `Cma lib, _ ->
           List.concat_map lib.Cmo_format.lib_units ~f:Ocaml_compiler.Cmo_format.imports
     in
-    let t = String.Hashtbl.create 64 in
-    List.iter imports ~f:(fun i ->
-        match Ocaml_compiler.Import_info.crc i with
-        | None -> ()
-        | Some crc -> (
-            let name = Ocaml_compiler.Import_info.name i in
-            let crc = Digest.to_hex crc in
-            match String.Hashtbl.find_opt t name with
-            | Some crc' when not (String.equal crc crc') ->
-                failwith
-                  (Printf.sprintf
-                     "c_of_ocaml: inconsistent assumptions over interface %s"
-                     name)
-            | _ -> String.Hashtbl.replace t name crc));
-    List.sort
-      ~cmp:(fun (a, _) (b, _) -> String.compare a b)
-      (String.Hashtbl.fold (fun n crc acc -> (n, crc) :: acc) t [])
+    Lwasm_of_ocaml_compiler.Lw_compile.interfaces imports
   in
   close_in ic;
   if times () then Format.eprintf "  parsing: %a@." Timer.print t;
@@ -517,7 +398,10 @@ let () =
   (* (an unknown name, an error of the command line) *)
   let flag set name = try set name with Failure msg -> raise (Arg.Bad msg) in
   let spec =
-    [ "-o", Arg.String (fun s -> output_file := Some s), "FILE Write the C code to FILE"
+    [ ( "-o"
+      , Arg.String (fun s -> output_file := Some s)
+      , "FILE Write the C code to FILE (for a plugin, wasm code if FILE ends with \
+         .wasm)" )
     ; ( "--split"
       , Arg.String (fun s -> split_dir := Some s)
       , "DIR Write the C code to several files, which can be compiled separately: \
@@ -621,7 +505,7 @@ let () =
   | Some input_file, Some output, None -> (
       Config.set_target `C;
       if !word_size = 64 then Targetint.set_num_bits 63;
-      register_primitives ();
+      C_purity.register ();
       try
         compile
           ~profile:!profile

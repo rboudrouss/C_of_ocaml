@@ -411,6 +411,13 @@ let functor_like ~context info =
 let trivial_function ~context info =
   (not info.recursive) && body_size ~context info <= 1 && closure_count ~context info = 0
 
+let leaf_function ~context info =
+  Config.Flag.inline_small ()
+  && (not info.recursive)
+  && closure_count ~context info = 0
+  && body_size ~context info <= 10
+  && not (contains_loop ~context info)
+
 (*
   We inline small functions which are simple (no closure, no
   recursive) when one of the argument is a function that would get
@@ -496,6 +503,7 @@ and should_inline ~context info args =
                   false
               | _ -> body_size ~context info < Config.Param.inlining_limit ())
            || trivial_function ~context info
+           || leaf_function ~context info
            || small_function ~context info args)
 
 let trace_inlining ~context info x args =
