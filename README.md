@@ -8,11 +8,13 @@
 > developed on `master`: see its
 > [README](https://github.com/rboudrouss/C_of_ocaml/blob/master/README.md).
 
-This branch adds a backend to c_of_ocaml that compiles OCaml plugins (`.cmo`,
-`.cma`) directly to WebAssembly modules: no C, no emscripten, no linker.
+This branch adds a backend to c_of_ocaml that compiles OCaml bytecode
+(plugins, `.cmo` and `.cma`, or whole programs) directly to WebAssembly
+modules: no C, no emscripten, no linker.
 
 ```sh
 c_of_ocaml plugin.cma -o plugin.wasm
+c_of_ocaml program.bc -o program.wasm
 ```
 
 The module is an emscripten side module with the ABI of the plugins of
@@ -22,8 +24,8 @@ in a web page.
 
 Since this step needs no native tool, and c_of_ocaml is itself an OCaml
 program that runs in wasm, the step from bytecode to a loaded plugin can
-happen in a browser. This could load arbitrary `.cma` files as plugins, or
-compile and run OCaml written in a page.
+happen in a browser: `compiler/lwasm-playground` compiles OCaml source in a
+page and runs it (see [below](#compiling-ocaml-in-a-web-page)).
 
 |  | `ocaml-emcc plugin` (master) | `c_of_ocaml -o x.wasm` (this branch) |
 | --- | --- | --- |
@@ -32,7 +34,7 @@ compile and run OCaml written in a page.
 | Runs in a browser | no | yes (c_of_ocaml compiled to wasm) |
 | Compile time (small plugin) | about 0.7 s | a few milliseconds |
 | Size (small plugin) | about 20 KB | 3 to 4 times smaller |
-| Speed | reference | about the same |
+| Speed | reference | 1.16 to 1.3 times slower (geometric means), plus 90 ms of startup |
 | Effects, `--cps-stack`, backtraces, own C stubs | yes | no |
 
 ## Requirements
@@ -113,44 +115,136 @@ let () =
     | Error e -> prerr_endline (Printexc.to_string e))
 ```
 
-### Running the compiler in wasm
+### Whole programs
 
-c_of_ocaml can be compiled by ocaml-emcc like any OCaml program. In
-interpreted mode, this takes a few seconds:
+A linked bytecode program can be compiled too:
 
 ```sh
-dune build compiler/bin-c_of_ocaml/c_of_ocaml.bc
-cp _build/default/compiler/bin-c_of_ocaml/c_of_ocaml.bc cooc.bc
-chmod u+w cooc.bc
-ocaml-emcc link --interpreted cooc.bc -o cooc.js --node-fs
-node cooc.js plugin.cmo -o plugin.wasm
+ocamlfind ocamlc -package str -linkpkg prog.ml -o prog.bc
+c_of_ocaml prog.bc -o prog.wasm
 ```
 
-Under node, `cooc.js` gives the same `.wasm` byte for byte as the native
-c_of_ocaml. In a page, the `.cmo` has to be put in emscripten's file system,
-and the `.wasm` read from it. This has not been tried yet, nor compiling the
-OCaml source itself in the page (with `ocamlc.byte`, compiled the same way).
+The whole program, its own copy of the standard library included, becomes a
+side module that registers no unit. A small ocaml-emcc host provides the
+runtime and the C stubs, and loads it. The program's `Domain` module
+reinitializes the domain-local state, so the host saves and restores it.
+An uncaught exception ends the program as natively (its `at_exit`, the
+message, exit code 2), through the program's `Printexc`. When the program
+does not link `Printexc`, the host's handler below prints the message
+instead, and the program's own `at_exit` functions do not run:
+
+```ocaml
+(* runner.ml *)
+external dls_get : unit -> Obj.t = "%dls_get"
+external dls_set : Obj.t -> unit = "caml_domain_dls_set"
+
+let () =
+  let dls = dls_get () in
+  Callback.register "Printexc.handle_uncaught_exception" (fun exn (_ : bool) ->
+      dls_set dls;
+      flush_all ();
+      prerr_endline ("Fatal error: exception " ^ Printexc.to_string exn);
+      exit 2);
+  dls_set (Obj.repr [||]);
+  Emcc_dynlink.loadfile (Sys.getenv "LWASM_PROGRAM");
+  dls_set dls
+```
+
+```sh
+ocamlfind ocamlc -package ocaml-emcc.dynlink -linkpkg -linkall runner.ml -o runner.bc
+ocaml-emcc link runner.bc -o runner.js --node-fs
+LWASM_PROGRAM=prog.wasm node runner.js
+```
+
+The runner must also link the C stubs the program uses (the packages of its
+stub libraries, or `-l libfoo.a` for those of the project).
+`benchmarks/lwasm/bench.py` builds such runners for the benchmarks.
+
+### Compiling OCaml in a web page
+
+`compiler/lwasm-playground` is a page that compiles OCaml source and runs it,
+all in the browser. Its program, built by ocaml-emcc, contains the bytecode
+compiler (compiler-libs) and this backend. For each snippet, it:
+
+1. writes the source to emscripten's file system,
+2. compiles it to a `.cmo` with `Compile.implementation` (as `ocamlc -c`),
+   against the `.cmi` of the standard library, preloaded in `/stdlib`,
+3. compiles the `.cmo` to a side module with `Lw_compile.file`,
+4. loads it in the program itself with `Emcc_dynlink.loadfile`.
+
+Snippet *n* is the unit `Snippet`*n*: it can use the earlier ones. The page
+calls `lwasmPlayground.run(source)`, which returns the log (errors, warnings)
+and the time of each step.
+
+```sh
+dune build compiler/lwasm-playground/playground.bc   # with ocaml-emcc.dynlink in OCAMLPATH
+mkdir -p www/stdlib && cd www
+cp $(ocamlfind ocamlc -where)/{stdlib,stdlib__*,camlinternal*,std_exit}.cmi stdlib/
+cp ../_build/default/compiler/lwasm-playground/{playground.bc,index.html} .
+ocaml-emcc link playground.bc -o playground.js -- --preload-file stdlib@/stdlib -sALLOW_MEMORY_GROWTH=1
+python3 -m http.server     # then open http://localhost:8000/
+```
+
+The program is linked in compiled mode (the plugins need it), in about three
+minutes on 4 cores: 17 MB of wasm, 230 KB of `.cmi`. In Chromium, a small
+snippet compiles in about 10 ms with `ocamlc` and 3 ms with c_of_ocaml, and
+loads in 2 ms (the first one takes longer, while the engine compiles the
+compiler). `compiler/lwasm-playground/test.js` does the same under node.
 
 ## Status
 
 `tools/lwasm_tests.sh` runs the tests of `compiler/tests-ocaml` and
 `compiler/tests-c` as plugins of a host that it builds with ocaml-emcc (see
-its header for its variables). With OCaml 5.5, 188 of the 242 tests that
+its header for its variables). With OCaml 5.5, 191 of the 245 tests that
 ocamlc compiles pass. The others use effects or domains, need arguments,
 files or C stubs, are known failures of the C backend, or fail the same way
 with the plugins built by `ocaml-emcc plugin` (deep recursions without JSPI,
 marshaled closures, memprof). The four plugins of ocaml-emcc's
 `tests/dynlink`, compiled by this backend, give its expected output.
 
+## Performance
+
+`benchmarks/lwasm/bench.py` compares three builds of 113 programs (39
+micro-benchmarks, 62 of Sandmark, 12 runs of 8 applications: alt-ergo,
+camlboy, cpdf, js_of_ocaml, menhir, ocamlc, ocamlformat, odoc): ocamlopt with
+flambda `-O3`, `ocaml-emcc link` (C, emcc `-O2`) and this backend, under
+node 26 on a Ryzen 7 1700X. Geometric means of the ratios of wall times:
+
+| group | emcc / flambda | lwasm / flambda | lwasm / emcc |
+| --- | ---: | ---: | ---: |
+| micro | 1.12 | 1.47 | 1.31 (1.16 for the runs over 0.5 s) |
+| Sandmark | 1.04 | 1.32 | 1.27 (1.16) |
+| applications | 2.48 | 3.13 | 1.26 |
+
+- Startup: 150 ms for an empty program, against 61 ms with ocaml-emcc and
+  1 ms natively. Most of it is emscripten's JavaScript loading the host as
+  a main module (its exports, the GOT), a fixed cost of plugins. The
+  applications run once per input file (odoc, alt-ergo, ocamlc) pay it
+  each time, along with the compilation of a module of several MB.
+- Same speed as emcc or faster on floating point code and on arrays of
+  unknown kind (qr_decomposition 0.67, levinson_durbin 0.94, mandelbrot6
+  0.90). Slowest on short calls and closures (tak, nqueens, objects: 1.5 to
+  1.8), where V8 keeps fewer values in registers than LLVM, and on calls to
+  the runtime of the host (string_split 1.7, compare_lists 1.6), slower
+  across modules.
+- Not comparable: some Sandmark programs need 63-bit integers or arrays
+  larger than wasm32 allows (fft, json, knucleotide, mergesort,
+  sequence_cps, menhir's sysver grammar...), and LLVM deletes the work of
+  some micro-benchmarks (loop, alloc, array_fold).
+
+```sh
+cd benchmarks/lwasm
+python3 bench.py fetch && python3 bench.py build && python3 bench.py run --runs 3
+python3 bench.py report results/*.jsonl
+```
+
 ## Limitations
 
-- Plugins only: a program is still compiled through C.
 - OCaml 5, wasm32. Hosts with wasm tail calls, without threads, without
   effect handlers.
 - No effect handlers (double translation and `--cps-stack` are refused).
 - No backtraces: the debug information is ignored.
 - A plugin cannot bring C stubs of its own.
-- The code is not optimized beyond what the engine does.
 - The code for the segmented stack of JSPI hosts is generated but untested.
 
 ## How it works
