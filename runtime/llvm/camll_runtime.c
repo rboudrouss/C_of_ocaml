@@ -632,9 +632,8 @@ static inline void camll_scan_slot(scanning_action action, void *fdata,
 /* The frames of a fiber, from the innermost one [sp] */
 static int camll_debug_stack = -1;
 
-/* The values of the frame [f], whose stack pointer is [sp] */
-static void camll_scan_frame(scanning_action action, void *fdata, char *sp,
-                             struct camll_frame *f)
+static void camll_scan_frame_slow(scanning_action action, void *fdata,
+                                  char *sp, struct camll_frame *f)
 {
   int32_t *ofs = camll_ofs(f);
   if (CAMLL_UNLIKELY(camll_debug_stack < 0))
@@ -660,6 +659,19 @@ static void camll_scan_frame(scanning_action action, void *fdata, char *sp,
   } else
     for (int i = 0; i < f->nslots; i++)
       camll_scan_slot(action, fdata, (value *)(sp + ofs[i]));
+}
+
+/* The values of the frame [f], whose stack pointer is [sp] */
+static inline void camll_scan_frame(scanning_action action, void *fdata,
+                                    char *sp, struct camll_frame *f)
+{
+  if (CAMLL_UNLIKELY(f->nderived > 0 || camll_debug_stack != 0)) {
+    camll_scan_frame_slow(action, fdata, sp, f);
+    return;
+  }
+  int32_t *ofs = camll_ofs(f);
+  for (int i = 0; i < f->nslots; i++)
+    camll_scan_slot(action, fdata, (value *)(sp + ofs[i]));
 }
 
 #ifdef CAMLL_PORTABLE
