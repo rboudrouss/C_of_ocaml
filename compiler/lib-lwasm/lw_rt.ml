@@ -139,7 +139,7 @@ let alloc_small env ~wosize ~tag =
     ; i32_lt_u
     ; If
         ( None
-        , [ Local_get dom; i32 wosize ]
+        , [ Hint false; Local_get dom; i32 wosize ]
           @ call env "camlc_alloc_small_gc" [ I32; I32 ] []
           @ [ Local_get dom; Load (I32_load, young_ptr_offset); Local_set p ]
         , [] )
@@ -228,13 +228,16 @@ let modify env a v =
   @ [ Local_set pa ]
   @ v
   @ [ Local_set pv; Local_get pv; Local_get pa; Load (I32_load, 0); i32_and; i32 1; i32_and ]
-  @ is_young env [ Local_get pa ]
-  @ [ i32_or
-    ; If
+  @ [ If
         ( None
         , [ Local_get pa; Local_get pv; Store (I32_store, 0) ]
-        , [ Local_get pa; Local_get pv ]
-          @ call env "camlc_modify_major" [ I32; I32 ] [] )
+        , is_young env [ Local_get pa ]
+          @ [ If
+                ( None
+                , [ Local_get pa; Local_get pv; Store (I32_store, 0) ]
+                , [ Local_get pa; Local_get pv ]
+                  @ call env "camlc_modify_major" [ I32; I32 ] [] )
+            ] )
     ]
 
 let string_length env s =

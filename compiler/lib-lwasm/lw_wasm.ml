@@ -84,6 +84,7 @@ type instr =
   | F64_const of int64
   | Op of int
   | Op_fc of int
+  | Hint of bool
 
 let i32_eqz = Op 0x45
 let i32_eq = Op 0x46
@@ -185,6 +186,8 @@ type t =
   ; data : Buffer.t
   ; mutable relocs : (int * reloc * int32) list
   ; mutable exports : (string * [ `Func of string | `Global of int ]) list
+  ; mutable weak : (string * string) list
+  ; mutable primitives : (string * int) list
   }
 
 let create () =
@@ -197,6 +200,8 @@ let create () =
   ; data = Buffer.create 65536
   ; relocs = []
   ; exports = []
+  ; weak = []
+  ; primitives = []
   }
 
 let import m ~module_ ~name desc =
@@ -228,6 +233,29 @@ let declare_bases m =
 let got_mem m name = import_global m ~module_:"GOT.mem" name ~mut:true I32
 
 let got_func m name = import_global m ~module_:"GOT.func" name ~mut:true I32
+
+(* The C type of a primitive: its arguments, or an array and their number *)
+let primitive_type arity =
+  { params = (if arity > 5 then [ I32; I32 ] else List.init ~len:arity ~f:(fun _ -> I32))
+  ; results = [ I32 ]
+  }
+
+let weak m module_ name =
+  if not (List.mem ~eq:Poly.equal (module_, name) m.weak)
+  then m.weak <- (module_, name) :: m.weak
+
+(* The address of the C primitive [name]: that of ocaml-emcc's adapter when the
+   program defines one, for a stub whose C signature differs from its OCaml
+   arity. A primitive the program lacks is replaced when the module is loaded
+   by a function raising [Failure], as ocaml-emcc does when linking *)
+let primitive_address m name ~arity =
+  let adapter = "ocaml_emcc_adapt__" ^ name in
+  let key = got_func m adapter in
+  weak m "GOT.func" adapter;
+  weak m "GOT.func" name;
+  if not (List.exists m.primitives ~f:(fun (n, _) -> String.equal n name))
+  then m.primitives <- (name, arity) :: m.primitives;
+  [ Global_get key; Global_get (got_func m name); Global_get key; Select ]
 
 let add_func m f =
   if String.Hashtbl.mem m.funcs f.f_name
@@ -317,6 +345,7 @@ type ctx =
   ; mutable type_list : functype list
   ; func_index : int String.Hashtbl.t
   ; global_index : int String.Hashtbl.t
+  ; mutable hints : (int * bool) list
   }
 
 let type_key t =
@@ -400,6 +429,9 @@ let rec instr ctx b labels i =
       instrs ctx b (Some l :: labels) body;
       op 0x0b
   | If (t, i1, i2) ->
+      (match i1 with
+      | Hint h :: _ -> ctx.hints <- (Buffer.length b, h) :: ctx.hints
+      | _ -> ());
       op 0x04;
       blocktype b t;
       instrs ctx b (None :: labels) i1;
@@ -474,6 +506,7 @@ let rec instr ctx b labels i =
   | Op_fc c ->
       op 0xfc;
       uleb b c
+  | Hint _ -> ()
 
 and instrs ctx b labels l = List.iter l ~f:(fun i -> instr ctx b labels i)
 
@@ -580,6 +613,7 @@ let encode m =
     ; type_list = []
     ; func_index = String.Hashtbl.create 1024
     ; global_index = String.Hashtbl.create 64
+    ; hints = []
     }
   in
   let imports =
@@ -613,6 +647,7 @@ let encode m =
       String.Hashtbl.add ctx.global_index ("export." ^ n) !nglobals;
       incr nglobals);
   let code = Buffer.create 65536 in
+  let hints = ref [] in
   vec code funcs (fun f ->
       let body = Buffer.create 4096 in
       let rec groups l =
@@ -626,8 +661,11 @@ let encode m =
       vec body (groups f.f_locals) (fun (n, t) ->
           uleb body n;
           valtype body t);
+      ctx.hints <- [];
       (try instrs ctx body [] f.f_body
        with Failure msg -> failwith (Printf.sprintf "%s (in %s)" msg f.f_name));
+      if not (List.is_empty ctx.hints)
+      then hints := (func_index ctx f.f_name, List.rev ctx.hints) :: !hints;
       Buffer.add_char body '\x0b';
       uleb code (Buffer.length body);
       Buffer.add_buffer code body);
@@ -643,6 +681,16 @@ let encode m =
    Buffer.add_char s '\001';
    uleb s (Buffer.length mem_info);
    Buffer.add_buffer s mem_info;
+   if not (List.is_empty m.weak)
+   then (
+     let info = Buffer.create 256 in
+     vec info m.weak (fun (module_, sym) ->
+         name info module_;
+         name info sym;
+         uleb info 1);
+     Buffer.add_char s '\004';
+     uleb s (Buffer.length info);
+     Buffer.add_buffer s info);
    let arch = Buffer.create 8 in
    name arch "wasm32";
    Buffer.add_char s '\006';
@@ -716,6 +764,16 @@ let encode m =
     Buffer.add_char s '\x0b';
     vec s (List.rev m.elem_order) (fun f -> uleb s (func_index ctx f));
     section b 9 s);
+  if not (List.is_empty !hints)
+  then (
+    let s = Buffer.create 4096 in
+    vec s (List.rev !hints) (fun (i, hs) ->
+        uleb s i;
+        vec s hs (fun (offset, h) ->
+            uleb s offset;
+            uleb s 1;
+            Buffer.add_char s (if h then '\001' else '\000')));
+    custom b "metadata.code.branch_hint" s);
   section b 10 code;
   (let s = Buffer.create (Buffer.length m.data + 16) in
    uleb s 1;
@@ -742,4 +800,9 @@ let encode m =
    uleb s (Buffer.length names);
    Buffer.add_buffer s names;
    custom b "name" s);
+  (let s = Buffer.create 1024 in
+   List.iter
+     (List.sort ~cmp:(fun (a, _) (b, _) -> String.compare a b) m.primitives)
+     ~f:(fun (name, arity) -> Printf.bprintf s "%s %d\n" name arity);
+   custom b "lwasm.primitives" s);
   Buffer.contents b

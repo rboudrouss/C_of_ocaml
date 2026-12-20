@@ -58,6 +58,7 @@ let analyze
     ~static_env
     ~source_name
     ~raises
+    ?ret
     (pc, args) =
   let ctx =
     { out
@@ -80,9 +81,10 @@ let analyze
     ; source_name
     ; raises
     ; ret =
-        (match fn with
-        | Some f -> Var.Hashtbl.find out.fun_returns f
-        | None -> Value)
+        (match ret, fn with
+        | Some r, _ -> r
+        | None, Some f -> Var.Hashtbl.find out.fun_returns f
+        | None, None -> Value)
     ; framed = false
     ; framed_blocks = None
     ; frame_push = ""

@@ -1,0 +1,8 @@
+grow 10 10 1
+grow_float 5 80 1
+loop 11
+while 33
+until 6
+get: index out of bounds
+sum_rec: index out of bounds
+sum_rec 6
