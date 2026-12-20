@@ -228,13 +228,6 @@ declare ptr addrspace(1) @camll_alloc_shr(iW, iW)
 declare void @caml_initialize(ptr addrspace(1), ptr addrspace(1))
 declare void @caml_modify(ptr addrspace(1), ptr addrspace(1))
 declare void @camll_modify(ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccall0(ptr)
-declare ptr addrspace(1) @camll_ccall1(ptr, ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccall2(ptr, ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccall3(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccall4(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccall5(ptr, ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
-declare ptr addrspace(1) @camll_ccallv(ptr, ptr, i32)
 declare ptr addrspace(1) @camll_raise_zero_divide()
 declare ptr addrspace(1) @camll_raise_bound_error()
 declare ptr addrspace(1) @camll_alloc_stack(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1))
@@ -343,6 +336,64 @@ slow:
 
 |})
     ~f:(fun s (k, v) -> Str.global_replace (Str.regexp_string k) (string_of_int v) s)
+  |> tls_model
+
+(* The wrappers calling the C primitives which may raise: [camll_ccallN f
+   a1 ... aN], and [camll_ccallv f argv n] for more arguments *)
+let c_wrappers () =
+  let wrapper name params call =
+    let params = String.concat ~sep:", " params in
+    if not !Ll_target.unwind
+    then Printf.sprintf "declare ptr addrspace(1) @%s(%s)\n" name params
+    else
+      Printf.sprintf
+        {|define ptr addrspace(1) @%s(%s) noinline personality ptr @__gcc_personality_v0 {
+entry:
+  %%ae = load iW, ptr @camll_async_exn
+  %%p = icmp ne iW %%ae, 1
+  br i1 %%p, label %%async, label %%call, !prof !0
+async:
+  %%r0 = call ptr addrspace(1) @camll_take_async_exn()
+  ret ptr addrspace(1) %%r0
+call:
+  %%r = invoke ptr addrspace(1) %s to label %%ok unwind label %%exn
+ok:
+  ret ptr addrspace(1) %%r
+exn:
+  %%l = landingpad { ptr, i32 } cleanup
+  %%ra = call ptr @llvm.addressofreturnaddress.p0()
+  %%e = call ptr addrspace(1) @camll_caught(ptr %%ra)
+  ret ptr addrspace(1) %%e
+}
+|}
+        name
+        params
+        call
+  in
+  let args n = List.init ~len:n ~f:(fun i -> Printf.sprintf "ptr addrspace(1) %%a%d" i) in
+  String.concat
+    ~sep:""
+    ((if !Ll_target.unwind
+      then
+        [ {|@camll_async_exn = external thread_local(initialexec) global iW
+declare ptr addrspace(1) @camll_take_async_exn()
+declare ptr addrspace(1) @camll_caught(ptr)
+declare ptr addrspace(1) @camll_ccallv_root(ptr, ptr, i32)
+declare i32 @__gcc_personality_v0(...)
+declare ptr @llvm.addressofreturnaddress.p0()
+|}
+        ]
+      else [])
+    @ List.init ~len:6 ~f:(fun n ->
+        wrapper
+          (Printf.sprintf "camll_ccall%d" n)
+          ("ptr %f" :: args n)
+          (Printf.sprintf "%%f(%s)" (String.concat ~sep:", " (args n))))
+    @ [ wrapper
+          "camll_ccallv"
+          [ "ptr %f"; "ptr %argv"; "i32 %n" ]
+          "@camll_ccallv_root(ptr %f, ptr %argv, i32 %n)"
+      ])
   |> tls_model
 
 (* The address of each thread-local variable, never kept across calls when

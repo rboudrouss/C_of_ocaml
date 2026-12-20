@@ -758,6 +758,10 @@ let () =
         Targetint.set_num_bits 31);
       (* With [tailcc], 2 registers hold arguments on i686 *)
       if arch "i[3-6]86" then Ll_target.register_args := 1;
+      Ll_target.unwind :=
+        (not !Ll_target.portable)
+        && arch "x86_64"
+        && Ocaml_version.compare Ocaml_version.current [ 5; 5 ] >= 0;
       (Ll_target.stdlib_default :=
          match !target_lib with
          | Some d -> d

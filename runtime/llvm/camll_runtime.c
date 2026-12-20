@@ -35,9 +35,10 @@
 
    - Exceptions are returned: a function returns
      [Make_exception_result(exn)] to raise [exn], and each call site
-     checks the result. C primitives raise with [longjmp] ([caml_raise]);
-     those which may raise are called through wrappers ([camll_ccallN])
-     turning the [longjmp] into a returned exception.
+     checks the result. C primitives raise with [longjmp] ([caml_raise]),
+     or by unwinding the stack ([CAMLL_UNWIND]); those which may raise are
+     called through wrappers ([camll_ccallN]) turning the exception into a
+     returned one.
 
    - Closures have the layout of the bytecode runtime (code pointer,
      closure info, Infix blocks for mutually recursive functions,
@@ -56,8 +57,8 @@
 #include <link.h>
 #ifdef CAMLL_PORTABLE
 #include <ucontext.h>
-#include <unwind.h>
 #endif
+#include <unwind.h>
 
 #ifdef CAMLL_PORTABLE
 /* The stacks of the fibers are switched by [camll_swap] where it is
@@ -114,6 +115,11 @@ typedef ucontext_t camll_context;
    (OCAML_VERSION_MAJOR == (major) && OCAML_VERSION_MINOR >= (minor)))
 #define CAMLL_OCAML_5_5 CAMLL_OCAML_AT_LEAST(5, 5)
 
+/* Must agree with [Ll_target.unwind] */
+#if CAMLL_OCAML_5_5 && defined(__x86_64__) && !defined(CAMLL_PORTABLE)
+#define CAMLL_UNWIND
+#endif
+
 #define CAMLL_LIKELY(x) __builtin_expect(!!(x), 1)
 #define CAMLL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -153,6 +159,7 @@ struct camll_link {
   char *sp;
   struct camll_link *prev;
   char *bottom; /* The frame of the C function calling generated code */
+  struct caml__roots_block *local_roots;
 #ifdef CAMLL_PORTABLE
   uintptr_t pc; /* The return address of the frame at [sp] */
 #endif
@@ -209,7 +216,7 @@ _Thread_local int64_t camll_args[256];
 /* An exception raised by an asynchronous action which an allocation ran
    (see [camll_alloc_gc]), raised at the next call of a C function which may
    raise; [Val_unit] if none */
-static _Thread_local value camll_async_exn = Val_unit;
+_Thread_local value camll_async_exn = Val_unit;
 
 /* The threads which run OCaml code start in a callback */
 static void camll_thread_start(void)
@@ -1061,6 +1068,7 @@ static void camll_init_roots(void)
   (link).sp = link##_fiber->last_sp;                                    \
   CAMLL_LINK_PC(link);                                                  \
   (link).bottom = __builtin_frame_address(0);                           \
+  (link).local_roots = Caml_state->local_roots;                         \
   (link).prev = link##_fiber->links;                                    \
   link##_fiber->links = &(link);                                        \
   link##_fiber->last_sp = NULL
@@ -1071,7 +1079,7 @@ static void camll_init_roots(void)
 /****************************************************************/
 /* Asynchronous actions and allocation */
 
-static value camll_take_async_exn(void)
+value camll_take_async_exn(void)
 {
   value exn = camll_async_exn;
   camll_async_exn = Val_unit;
@@ -1151,6 +1159,36 @@ void camll_modify(volatile value *fp, value val)
    can use the lightweight builtin setjmp, with this [caml_raise] (and the
    rest of runtime/fail_byt.c) */
 #if CAMLL_OCAML_5_5 && (defined(__x86_64__) || defined(__i386__))
+#ifdef CAMLL_UNWIND
+static _Thread_local struct _Unwind_Exception camll_unwind_exn;
+static _Thread_local value camll_raised;
+
+CAMLnoret static void camll_uncaught(value v)
+{
+  caml_terminate_signals();
+  caml_fatal_uncaught_exception(v);
+}
+
+static _Unwind_Reason_Code camll_unwind_stop(
+  int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
+  struct _Unwind_Exception *e, struct _Unwind_Context *ctx, void *arg)
+{
+  (void)version, (void)cls, (void)e, (void)ctx, (void)arg;
+  if (actions & _UA_END_OF_STACK) camll_uncaught(camll_raised);
+  return _URC_NO_REASON;
+}
+
+CAMLexport void caml_raise(value v)
+{
+  Caml_check_caml_state();
+  caml_channel_cleanup_on_raise();
+  camll_raised = caml_process_pending_actions_with_root_res(v).data;
+  camll_unwind_exn.exception_class = 0x4f43414d4c4c0000;
+  camll_unwind_exn.exception_cleanup = NULL;
+  _Unwind_ForcedUnwind(&camll_unwind_exn, camll_unwind_stop, NULL);
+  camll_uncaught(camll_raised);
+}
+#else
 typedef void *camll_jmp_buf[5];
 #define CAMLL_SETJMP(buf) __builtin_setjmp(buf)
 
@@ -1167,6 +1205,7 @@ CAMLexport void caml_raise(value v)
   Caml_state->local_roots = Caml_state->external_raise->local_roots;
   __builtin_longjmp(*(camll_jmp_buf *)Caml_state->external_raise->jmp, 1);
 }
+#endif
 
 static void camll_check_global_data(char const *name, char const *msg)
 {
@@ -1262,7 +1301,51 @@ typedef sigjmp_buf camll_jmp_buf;
 #define CAMLL_SETJMP(buf) sigsetjmp(buf, 0)
 #endif
 
-/* Backtraces: the locations of raises and calls */
+typedef value (*camll_prim0)(void);
+typedef value (*camll_prim1)(value);
+typedef value (*camll_prim2)(value, value);
+typedef value (*camll_prim3)(value, value, value);
+typedef value (*camll_prim4)(value, value, value, value);
+typedef value (*camll_prim5)(value, value, value, value, value);
+typedef value (*camll_primv)(value *, int);
+
+#ifdef CAMLL_UNWIND
+/* The wrappers [camll_ccallN] are generated (see ll_apply.ml): a C
+   primitive raises by unwinding the stack to the landing pad of the
+   wrapper, which returns [camll_caught], given the address of its return
+   address */
+value camll_ccall0(camll_prim0 f);
+value camll_ccall1(camll_prim1 f, value a);
+value camll_ccall2(camll_prim2 f, value a, value b);
+
+value camll_caught(char *ra)
+{
+  struct camll_fiber *fiber = camll_running;
+  struct camll_link *l = fiber->links;
+  if (l != NULL && l->bottom < ra) {
+    while (l->prev != NULL && l->prev->bottom < ra) l = l->prev;
+    fiber->links = l->prev;
+    fiber->last_sp = l->sp;
+  }
+  Caml_state->local_roots =
+    fiber->links == NULL ? NULL : fiber->links->local_roots;
+  return Make_exception_result(camll_raised);
+}
+
+/* A primitive of more than 5 arguments: [argv] is an array of the frame
+   of the generated code, which the GC does not see; its values are rooted
+   here first */
+value camll_ccallv_root(camll_primv f, value *argv, int argc)
+{
+  CAMLparam0();
+  value args[argc];
+  value r;
+  for (int i = 0; i < argc; i++) args[i] = argv[i];
+  CAMLxparamN(args, argc);
+  r = f(args, argc);
+  CAMLreturn(r);
+}
+#else
 /* Call [f], turning an exception it raises with longjmp into an
    exception result. The links of the segments of the stack are those of
    the caller. */
@@ -1290,14 +1373,6 @@ typedef sigjmp_buf camll_jmp_buf;
   res = call;                                                           \
   Caml_state->external_raise = saved;                                   \
   return res
-
-typedef value (*camll_prim0)(void);
-typedef value (*camll_prim1)(value);
-typedef value (*camll_prim2)(value, value);
-typedef value (*camll_prim3)(value, value, value);
-typedef value (*camll_prim4)(value, value, value, value);
-typedef value (*camll_prim5)(value, value, value, value, value);
-typedef value (*camll_primv)(value *, int);
 
 value camll_ccall0(camll_prim0 f) { CAMLL_CCALL(f()); }
 
@@ -1339,6 +1414,8 @@ value camll_ccallv(camll_primv f, value *argv, int argc)
   r = camll_ccallv_rooted(f, args, argc);
   CAMLreturn(r);
 }
+
+#endif
 
 extern value caml_domain_spawn(value callback, value term_sync);
 

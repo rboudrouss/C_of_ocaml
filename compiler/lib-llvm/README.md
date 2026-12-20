@@ -99,7 +99,9 @@ stacks of the fibers have 256 KiB (`CAMLL_FIBER_STACK`, in KiB).
   cannot raise are found by a first translation of the program; they may
   then return unboxed numbers. C primitives which may raise are called
   through wrappers (`camll_ccallN`) turning their `longjmp` into an
-  exception result. Those declared `[@@noalloc]`, by the interfaces of the
+  exception result. On x86-64 (OCaml 5.5), the wrappers are generated with
+  a landing pad and `caml_raise` unwinds the stack to it, so that a call
+  which does not raise costs no more than in native code. Those declared `[@@noalloc]`, by the interfaces of the
   program (their `.cmi`, found next to its libraries, if it has the digest
   the program was linked with) or by the implementations of the standard
   library (`.cmt`), are called directly, as native code does: the C

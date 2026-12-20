@@ -360,6 +360,7 @@ let f (p : program) ~global_flow_data ~deadcode_sentinel ~debug_info closures =
   Option.iter !Ll_target.triple ~f:(fun t -> Printf.bprintf b "target triple = \"%s\"\n" t);
   Buffer.add_char b '\n';
   Buffer.add_string b (Ll_apply.prelude ());
+  Buffer.add_string b (Ll_apply.c_wrappers ());
   Buffer.add_string b (Ll_apply.effect_declarations ());
   Buffer.add_string b (Ll_apply.tls_helpers ());
   String.Hashtbl.iter (fun _ d -> Buffer.add_string b d; Buffer.add_char b '\n') out.decls;

@@ -22,6 +22,10 @@
    unwind tables, and switches fibers with [ucontext] *)
 let portable = ref false
 
+(* The C primitives raise by unwinding the stack to the wrappers calling
+   them, instead of a [longjmp] to a context saved by each call *)
+let unwind = ref false
+
 (* The data layout of the target, without the non-integral address space of
    the values *)
 let datalayout =
