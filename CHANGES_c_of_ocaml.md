@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- `-o FILE.wasm` emits a wasm module directly, without C (experimental).
 - `--version` names the js_of_ocaml it is based on as `git describe`
   does: `0.1.0 (based on js_of_ocaml 6.5.0-62-gbfba9baf)`, 62 commits after
   6.5.0.
