@@ -97,11 +97,12 @@ and mark_reachable st pc =
     let block = Addr.Map.find pc st.blocks in
     List.iter block.body ~f:(fun i ->
         match i with
-        | Let (_, Prim (Extern ("caml_update_dummy", _), [ Pv x; Pv y ])) ->
-            if st.live.(Var.idx x) = 0
-            then
+        | Let (r, Prim (Extern ("caml_update_dummy", _), [ Pv x; Pv y ])) ->
+            if st.live.(Var.idx x) = 0 && st.live.(Var.idx r) = 0
+            then (
               (* We will keep this instruction only if x is live *)
-              add_def st.defs x (Field_update y)
+              add_def st.defs x (Field_update y);
+              add_def st.defs r (Var x))
             else (
               mark_var st x;
               mark_var st y)
@@ -139,8 +140,8 @@ and mark_reachable st pc =
 
 let live_instr st i =
   match i with
-  | Let (r, Prim (Extern ("caml_update_dummy", _), [ Pv x; Pv _ ])) ->
-      st.live.(Var.idx x) > 0 || st.live.(Var.idx r) > 0
+  | Let (_, Prim (Extern ("caml_update_dummy", _), [ Pv x; Pv _ ])) ->
+      st.live.(Var.idx x) > 0
   | Let (x, e) -> st.live.(Var.idx x) > 0 || not (pure_expr st.pure_funs e)
   | Assign (x, _) | Set_field (x, _, _, _) -> st.live.(Var.idx x) > 0
   | Event _ | Offset_ref _ | Array_set _ -> true
