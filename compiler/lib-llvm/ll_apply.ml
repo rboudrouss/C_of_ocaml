@@ -188,6 +188,18 @@ let call_exact buf ~max_arity =
     gc;
   finish b buf
 
+(* The runtime is linked statically: on x86, its thread-local variables are
+   at constant offsets from the thread pointer, rather than offsets loaded
+   from the GOT which LLVM keeps in callee-saved registers *)
+let tls_model s =
+  match !Ll_target.tls with
+  | Ll_target.Direct ->
+      Str.global_replace
+        (Str.regexp_string "thread_local(initialexec)")
+        "thread_local(localexec)"
+        s
+  | Aarch64_thread_pointer | Call -> s
+
 let prelude () =
   let w = word_size () in
   List.fold_left
@@ -330,6 +342,7 @@ slow:
 
 |})
     ~f:(fun s (k, v) -> Str.global_replace (Str.regexp_string k) (string_of_int v) s)
+  |> tls_model
 
 (* The address of each thread-local variable, never kept across calls when
    the thread pointer is in a register (see [Ll_target.tls]) *)
@@ -393,6 +406,7 @@ let effect_declarations () =
      addrspace(1))\n\
      @camll_msg_n = external thread_local(initialexec) global i64\n\
      @camll_msg = external thread_local(initialexec) global [3 x ptr addrspace(1)]\n"
+    |> tls_model
   else
     String.concat
       ~sep:""
