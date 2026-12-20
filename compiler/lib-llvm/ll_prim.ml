@@ -521,6 +521,40 @@ let number_of_typ (t : Typing.typ) =
   | Number (Nativeint, _) -> Some Nat
   | _ -> None
 
+(* A call of a primitive declared [@@noalloc], as in native code *)
+let native_call ctx name args res =
+  let b = ctx.b in
+  let args =
+    List.map args ~f:(fun ((r : Ll_target.native_repr), (a : arg)) ->
+        match r with
+        | Value -> vt, a.get Val
+        | Float -> "double", a.get Dbl
+        | Int64 -> "i64", a.get I64
+        | Int32 -> "i32", a.get I32
+        | Nativeint -> iw, a.get Nat
+        | Untagged -> iw, untag b (a.get Tag))
+  in
+  let r =
+    match (res : Ll_target.native_repr) with
+    | Value -> Val
+    | Float -> Dbl
+    | Int64 -> I64
+    | Int32 -> I32
+    | Nativeint | Untagged -> Nat
+  in
+  Ll_data.declare
+    ctx.p.out
+    name
+    (Printf.sprintf
+       "declare %s @%s(%s)"
+       (lltype r)
+       name
+       (String.concat ~sep:", " (List.map args ~f:fst)));
+  let v = ins b "call %s @%s(%s) %s" (lltype r) name (args_text args) leaf in
+  match res with
+  | Untagged -> Tag, tag_int b v
+  | _ -> r, v
+
 (* The translation of a primitive: its representation and value *)
 let primitive ctx traps name (args : arg list) : repr * string =
   let n = List.length args in
@@ -1050,18 +1084,25 @@ let primitive ctx traps name (args : arg list) : repr * string =
               Val, ccall ctx traps "camll_ml_gc_ramp_up" [ arg Val 0 ]
           | "caml_domain_spawn", 2 ->
               Val, ccall ctx traps "camll_domain_spawn" [ arg Val 0; arg Val 1 ]
-          | _ ->
+          | _ -> (
               if String.length name > 0 && Char.equal name.[0] '%'
               then
                 failwith (Printf.sprintf "llvm_of_ocaml: unsupported primitive %s" name);
               let vs = List.map args ~f:(fun a -> a.get Val) in
-              if StringSet.mem name noraise_primitives && n <= 5
-              then (
-                declare_prim ctx name n;
-                ( Val
-                , c_call ctx ~gc:(not (StringSet.mem name nogc_primitives)) name (vals vs)
-                ))
-              else Val, ccall ctx traps name vs))
+              match StringMap.find_opt name !Ll_target.noalloc_primitives with
+              | Some (native, reprs, res) when List.length reprs = n ->
+                  native_call ctx native (List.combine reprs args) res
+              | _ ->
+                  if StringSet.mem name noraise_primitives && n <= 5
+                  then (
+                    declare_prim ctx name n;
+                    ( Val
+                    , c_call
+                        ctx
+                        ~gc:(not (StringSet.mem name nogc_primitives))
+                        name
+                        (vals vs) ))
+                  else Val, ccall ctx traps name vs)))
 
 let simple_prim ctx p args =
   let b = ctx.b in

@@ -67,3 +67,17 @@ let register_args = ref 5
 let stdlib_default = ref ""
 
 let stdlib_override : string option ref = ref None
+
+type native_repr =
+  | Value
+  | Float
+  | Int64
+  | Int32
+  | Nativeint
+  | Untagged
+
+(* The primitives declared [@@noalloc]: their C function in native code, and
+   the representations of its arguments and result *)
+let noalloc_primitives : (string * native_repr list * native_repr) Stdlib.StringMap.t ref
+    =
+  ref Stdlib.StringMap.empty

@@ -270,8 +270,9 @@ let needed_libraries so =
 (* The static libraries of the C stubs of the shared libraries the
    bytecode executable loads (dllNAME.so -> libNAME.a), and the shared
    libraries they need *)
-let stub_libraries ~ocaml_lib sections =
-  (* The library of OCaml (of the target), then the search path of ocamlrun *)
+(* The library of OCaml (of the target), the search path of ocamlrun, and
+   the directories of the packages of the switch *)
+let library_dirs ~ocaml_lib sections =
   let env =
     match Sys.getenv_opt "CAML_LD_LIBRARY_PATH" with
     | Some p ->
@@ -300,8 +301,6 @@ let stub_libraries ~ocaml_lib sections =
       | None -> [])
     @ ld_conf
   in
-  (* The directories of the packages of the switch, and their
-     subdirectories (lwt/unix...) *)
   let site = Filename.dirname ocaml_lib in
   let rec subdirs depth d =
     if depth = 0
@@ -316,7 +315,108 @@ let stub_libraries ~ocaml_lib sections =
       with Sys_error _ -> []
   in
   let packages = subdirs 3 site in
-  let dirs = dirs @ List.map dirs ~f:Filename.dirname @ packages in
+  dirs @ List.map dirs ~f:Filename.dirname @ packages
+
+let native_repr (r : Ocaml_common.Primitive.native_repr) : Ll_target.native_repr =
+  match r with
+  | Same_as_ocaml_repr -> Value
+  | Unboxed_float -> Float
+  | Unboxed_integer Pint64 -> Int64
+  | Unboxed_integer Pint32 -> Int32
+  | Unboxed_integer Pnativeint -> Nativeint
+  | Untagged_immediate -> Untagged
+
+let add_noalloc acc (p : Ocaml_common.Primitive.description) =
+  if p.prim_alloc || StringMap.mem p.prim_name acc
+  then acc
+  else
+    StringMap.add
+      p.prim_name
+      ( (if String.equal p.prim_native_name "" then p.prim_name else p.prim_native_name)
+      , List.map p.prim_native_repr_args ~f:native_repr
+      , native_repr p.prim_native_repr_res )
+      acc
+
+(* The primitives declared [@@noalloc] by the interfaces of the program,
+   found next to its libraries (an interface is used only if its digest is
+   the one the program was linked with), and by the implementations of the
+   standard library *)
+let noalloc_primitives ~ocaml_lib sections =
+  match section "CRCS" sections with
+  | None -> StringMap.empty
+  | Some crcs ->
+      let crcs : Ocaml_compiler.Import_info.table = Marshal.from_string crcs 0 in
+      let dirs = library_dirs ~ocaml_lib sections in
+      let objs d =
+        try
+          Array.to_list (Sys.readdir d)
+          |> List.filter ~f:(fun f -> Filename.check_suffix f ".objs")
+          |> List.map ~f:(fun f -> Filename.concat (Filename.concat d f) "byte")
+        with Sys_error _ -> []
+      in
+      let dirs = dirs @ List.concat_map dirs ~f:objs in
+      let cmis = String.Hashtbl.create 1024 in
+      List.iter (List.rev dirs) ~f:(fun d ->
+          try
+            Array.iter (Sys.readdir d) ~f:(fun f ->
+                if Filename.check_suffix f ".cmi"
+                then String.Hashtbl.add cmis f (Filename.concat d f))
+          with Sys_error _ -> ());
+      let rec signature acc items =
+        List.fold_left items ~init:acc ~f:(fun acc (item : Types.signature_item) ->
+            match item with
+            | Sig_value (_, { val_kind = Val_prim p; _ }, _) -> add_noalloc acc p
+            | Sig_module (_, _, { md_type = Mty_signature s; _ }, _, _) -> signature acc s
+            | _ -> acc)
+      in
+      let rec structure acc items =
+        List.fold_left items ~init:acc ~f:(fun acc (item : Typedtree.structure_item) ->
+            match item.str_desc with
+            | Tstr_primitive { val_val = { val_kind = Val_prim p; _ }; _ } ->
+                add_noalloc acc p
+            | Tstr_module { mb_expr = { mod_desc = Tmod_structure s; _ }; _ } ->
+                structure acc s.str_items
+            | _ -> acc)
+      in
+      let implementation acc cmi =
+        let cmt = Filename.remove_extension cmi ^ ".cmt" in
+        if String.equal (Filename.dirname cmi) ocaml_lib && Sys.file_exists cmt
+        then
+          try
+            match (Cmt_format.read_cmt cmt).cmt_annots with
+            | Implementation s -> structure acc s.str_items
+            | _ -> acc
+          with _ -> acc
+        else acc
+      in
+      List.fold_left
+        (Ocaml_compiler.Import_info.to_list crcs)
+        ~init:StringMap.empty
+        ~f:(fun acc info ->
+          let name = Ocaml_compiler.Import_info.name info in
+          match Ocaml_compiler.Import_info.crc info with
+          | None -> acc
+          | Some crc -> (
+              let files =
+                List.concat_map
+                  [ String.uncapitalize_ascii name ^ ".cmi"; name ^ ".cmi" ]
+                  ~f:(String.Hashtbl.find_all cmis)
+              in
+              let matching f =
+                try
+                  let cmi = Cmi_format.read_cmi f in
+                  List.find_map cmi.cmi_crcs ~f:(function
+                    | n, Some c when String.equal n name && String.equal c crc ->
+                        Some (f, cmi.cmi_sign)
+                    | _ -> None)
+                with _ -> None
+              in
+              match List.find_map files ~f:matching with
+              | Some (f, s) -> implementation (signature acc s) f
+              | None -> acc))
+
+let stub_libraries ~ocaml_lib sections =
+  let dirs = library_dirs ~ocaml_lib sections in
   let find f = List.find_opt dirs ~f:(fun d -> Sys.file_exists (Filename.concat d f)) in
   match section "DLLS" sections with
   | None -> [], []
@@ -373,9 +473,10 @@ let ocaml_config () =
   ignore (Unix.close_process_in ic);
   l
 
-let compile ~input_file ~profile =
+let compile ~input_file ~ocaml_lib ~profile =
   let ic = open_in_bin input_file in
   let sections = read_sections ic in
+  Ll_target.noalloc_primitives := noalloc_primitives ~ocaml_lib sections;
   Ll_target.stdlib_override :=
     Option.map (section "OSLD" sections) ~f:(fun s ->
         match String.index_opt s '\000' with
@@ -660,8 +761,19 @@ let () =
              match section "standard_library_default" config with
              | Some d -> d
              | None -> Option.value ~default:"" (section "standard_library" config)));
+      let ocaml_lib, c_libraries =
+        match !target_lib with
+        | Some d ->
+            d, Option.value ~default:"-lm -lpthread" (makefile_config d "BYTECCLIBS")
+        | None ->
+            let config = ocaml_config () in
+            ( Option.get (section "standard_library" config)
+            , Option.value
+                ~default:"-lm -lpthread"
+                (section "bytecomp_c_libraries" config) )
+      in
       try
-        let ll, sections = compile ~input_file ~profile:!profile in
+        let ll, sections = compile ~input_file ~ocaml_lib ~profile:!profile in
         if Filename.check_suffix output ".ll"
         then write_file output ll
         else
@@ -680,17 +792,6 @@ let () =
           write_file (file "program.ll") ll;
           List.iter Runtime_files.files ~f:(fun (name, contents) ->
               write_file (file name) contents);
-          let ocaml_lib, c_libraries =
-            match !target_lib with
-            | Some d ->
-                d, Option.value ~default:"-lm -lpthread" (makefile_config d "BYTECCLIBS")
-            | None ->
-                let config = ocaml_config () in
-                ( Option.get (section "standard_library" config)
-                , Option.value
-                    ~default:"-lm -lpthread"
-                    (section "bytecomp_c_libraries" config) )
-          in
           let portable = !Ll_target.portable in
           let t = Timer.make () in
           run
