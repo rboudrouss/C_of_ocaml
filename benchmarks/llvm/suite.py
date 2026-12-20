@@ -34,11 +34,13 @@ MICRO = [
 ]
 MICRO_PACKAGES = {"pidigits": ("zarith",), "json": ("yojson",)}
 MICRO_CCLIBS = {"pidigits": ("-lgmp",)}
+MICRO_INCOMPARABLE = {"loop": "an empty loop, which LLVM removes"}
 
 
 def micro():
     return [Bench(m, "micro", "micro", m, packages=MICRO_PACKAGES.get(m, ()),
-                  cclibs=MICRO_CCLIBS.get(m, ())) for m in MICRO]
+                  cclibs=MICRO_CCLIBS.get(m, ()), incomparable=MICRO_INCOMPARABLE.get(m))
+            for m in MICRO]
 
 
 OPAQUE = "Sys.opaque_identity is lost in the bytecode: the work is dead code"
@@ -94,26 +96,29 @@ SANDMARK = [
     sm("stacks_floats", "simple-tests/stacks", "20000", "floats-large"),
     sm("weakretain", "simple-tests/weakretain", "50", "10000000"),
     sm("lazylist", "simple-tests/lazylist", "100000", "100"),
-    sm("lists_int", "simple-tests/lists", "int", "100000"),
-    sm("lists_string", "simple-tests/lists", "string", "100000"),
-    sm("lists_float_array", "simple-tests/lists", "float-array", "100000"),
+    sm("lists_int", "simple-tests/lists", "int", "100000", incomparable=OPAQUE),
+    sm("lists_string", "simple-tests/lists", "string", "100000", incomparable=OPAQUE),
+    sm("lists_float_array", "simple-tests/lists", "float-array", "100000", incomparable=OPAQUE),
     sm("finalise", "simple-tests/finalise", "50"),
     sm("morestacks", "simple-tests/morestacks", "1_000", incomparable=OPAQUE),
-    sm("alloc", "simple-tests/alloc", "200_000"),
+    sm("alloc", "simple-tests/alloc", "200_000", incomparable=OPAQUE),
     sm("stack_push_pop", "stdlib/stack_bench", "stack_push_pop", "100000000"),
-    sm("array_fold", "stdlib/array_bench", "array_fold", "1000", "1000000"),
+    sm("array_fold", "stdlib/array_bench", "array_fold", "1000", "1000000", incomparable=OPAQUE),
     sm("bytes_get", "stdlib/bytes_bench", "bytes_get", "100000000"),
     sm("bytes_concat", "stdlib/bytes_bench", "bytes_concat", "20000000"),
     sm("set_add_rem", "stdlib/set_bench", "set_add_rem", "4000000"),
     sm("hashtbl_find", "stdlib/hashtbl_bench", "hashtbl_find", "60000000"),
-    sm("caml_hash_tuple", "stdlib/hashtbl_bench", "caml_hash_tuple", "100000"),
+    sm("caml_hash_tuple", "stdlib/hashtbl_bench", "caml_hash_tuple", "100000",
+       incomparable=OPAQUE),
     sm("string_split", "stdlib/string_bench", "string_split_on_char", "500000"),
-    sm("string_compare", "stdlib/string_bench", "string_compare", "20000"),
+    sm("string_compare", "stdlib/string_bench", "string_compare", "20000", incomparable=OPAQUE),
     sm("str_search_forward", "stdlib/str_bench", "str_search_forward", "5000000"),
     sm("compare_lists", "stdlib/pervasives_bench", "pervasives_compare_lists", "100000000"),
-    sm("equal_strings", "stdlib/pervasives_bench", "pervasives_equal_strings", "20000000"),
+    sm("equal_strings", "stdlib/pervasives_bench", "pervasives_equal_strings", "20000000",
+       incomparable=OPAQUE),
     sm("map_add", "stdlib/map_bench", "map_add", "1000000"),
-    sm("big_array_int_rev", "stdlib/big_array_bench", "big_array_int_rev", "1024", "50000"),
+    sm("big_array_int_rev", "stdlib/big_array_bench", "big_array_int_rev", "1024", "50000",
+       incomparable=OPAQUE),
     sm("durand_kerner_aberth", "numerical-analysis/durand_kerner_aberth"),
     sm("fft_na", "numerical-analysis/fft"),
     sm("levinson_durbin", "numerical-analysis/levinson_durbin"),
