@@ -1,5 +1,15 @@
 # c_of_ocaml
 
+> **Experimental branch (`exp-linear-wasm`).** The `exp-` prefix marks an
+> experiment: this branch adds a backend that compiles plugins (`.cmo`,
+> `.cma`) directly to wasm modules, without C or emcc (see
+> [compiler/lib-lwasm/README.md](compiler/lib-lwasm/README.md)), so that
+> OCaml can be compiled and loaded in the browser. It is not actively
+> maintained: it is not merged into `master`, not released, not rebased on
+> new versions, and may stop building at any time. Unlike c_of_ocaml, its
+> code was mostly written by an AI coding agent ("vibe-coded").
+> c_of_ocaml itself is developed on `master`.
+
 c_of_ocaml compiles OCaml bytecode executables to C. Used with
 [ocaml-emcc](https://github.com/rboudrouss/ocaml-emcc), the C code is compiled
 to WebAssembly by emscripten together with the OCaml runtime and the C stubs
