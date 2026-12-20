@@ -125,12 +125,15 @@ llvm_of_ocaml prog.bc -o prog --target aarch64-linux-gnu \
 - **Ecosystem**: js_of_ocaml, menhir, ocamlformat and odoc compiled by
   llvm_of_ocaml give the same outputs as their native builds; the test
   suites of lwt, eio, domainslib and containers pass.
-- **Speed** (December 2026, on a Ryzen 7 1700X, against `ocamlopt` with
-  flambda `-O3`): faster on most benchmarks (an emulator, camlboy, 8.2 s
-  against 11.6 s; lexifi 6.1 against 7.7 s; llvm_of_ocaml compiled by
-  itself is 14% faster than its build by `ocamlopt`), 3 to 10% slower on
-  bigarrays, nbody, fannkuch, objects, kb and deep exceptions, and 1.4 to 2 times slower on
-  programs dominated by effect switches.
+- **Speed** (December 2026, on a Ryzen 7 1700X, 127 programs against
+  `ocamlopt` with flambda `-O3`, see `benchmarks/llvm`): 14% faster in
+  geometric mean (an emulator, camlboy, 7.5 s against 9.7 s; lexifi 5.7
+  against 6.9 s; menhir 10% faster; llvm_of_ocaml compiled by itself 4%
+  faster), 4 to 17% slower on call-heavy code (fib, taku), lazy lists,
+  ephemerons (zdd) and js_of_ocaml, 1.3 times slower on fannkuch (the
+  bytecode does not say that an array holds integers) and on Lwt thread
+  rings (flambda inlines more), and 1.3 to 1.8 times slower on programs
+  dominated by effect switches.
 - **Compile time**: LLVM at `-O3` on a whole program is slow (about a
   minute and a half for `ocamlc.byte`); `-j` parallelizes the code
   generation.
