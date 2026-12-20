@@ -18,6 +18,10 @@
 #   JOBS        number of tests run in parallel (default: nproc)
 #   WORKDIR     where the tests are built (default: a temporary directory)
 #   NODE        node (default: node)
+#   HOST_FLAGS  more flags for ocaml-emcc link when building the host
+#               (--effects double-translation, --cps-stack, --jspi)
+#   COOC_FLAGS  more flags for c_of_ocaml, matching those of the host
+#               (--effects double-translation, --cps-stack)
 
 set -u
 
@@ -26,6 +30,8 @@ C_OF_OCAML=${C_OF_OCAML:-$ROOT/_build/default/compiler/bin-c_of_ocaml/c_of_ocaml
 OCAML_EMCC=${OCAML_EMCC:-ocaml-emcc}
 JOBS=${JOBS:-$(nproc)}
 NODE=${NODE:-node}
+HOST_FLAGS=${HOST_FLAGS:-}
+COOC_FLAGS=${COOC_FLAGS:-}
 WORKDIR=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$WORKDIR"
 WORKDIR=$(cd "$WORKDIR" && pwd)
@@ -42,12 +48,12 @@ let () =
 ML
   (cd "$WORKDIR/host" \
     && ocamlfind ocamlc -package unix,str,ocaml-emcc.dynlink -linkpkg -linkall host.ml -o host.bc \
-    && OCAML_EMCC_C_OF_OCAML=$C_OF_OCAML "$OCAML_EMCC" link host.bc -o host.js --node-fs) \
+    && OCAML_EMCC_C_OF_OCAML=$C_OF_OCAML "$OCAML_EMCC" link host.bc -o host.js --node-fs $HOST_FLAGS) \
     > "$WORKDIR/host/build.log" 2>&1 \
     || { echo "cannot build the host, see $WORKDIR/host/build.log"; exit 2; }
   HOST=$WORKDIR/host/host.js
 fi
-export C_OF_OCAML HOST NODE WORKDIR
+export C_OF_OCAML HOST NODE WORKDIR COOC_FLAGS
 
 run_test() {
   local ml=$1 dir name exp w deps files
@@ -79,7 +85,7 @@ run_test() {
   files=$(ocamlfind ocamldep -sort $deps "$name.ml")
   ocamlfind ocamlc -package unix,str -w -a -a $(ls ./*.mli 2>/dev/null) $files \
     -o "$name.cma" > build.log 2>&1 || { res SKIP ocamlc; return; }
-  "$C_OF_OCAML" "$name.cma" -o "$name.wasm" > cooc.log 2>&1 \
+  "$C_OF_OCAML" $COOC_FLAGS "$name.cma" -o "$name.wasm" > cooc.log 2>&1 \
     || { res FAIL "c_of_ocaml: $(head -c 150 cooc.log | tr '\n' ' ')"; return; }
   LWASM_PLUGIN=$name.wasm timeout 60 "$NODE" "$HOST" > out.txt 2>&1
   if diff -q <(sed -e '$a\' out.txt) <(sed -e '$a\' "$exp") > /dev/null; then
