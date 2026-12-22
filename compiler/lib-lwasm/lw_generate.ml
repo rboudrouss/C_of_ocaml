@@ -54,7 +54,12 @@ let apply_functions mc n =
   let slot j = [ Local_get fp; Load (I32_load, 4 * j) ] in
   let release = set_sp env [ Local_get fp; i32 (4 * (n + 1)); i32_add ] in
   let make_pap closure count args =
-    closure @ count @ args @ call_v env "camlc_make_pap" 3 @ [ Local_set r ] @ release
+    closure
+    @ count
+    @ args
+    @ call_v env "camlc_make_pap" 3
+    @ [ Local_set r ]
+    @ release
     @ [ Local_get r; Return ]
   in
   let rec dispatch k =
@@ -72,8 +77,9 @@ let apply_functions mc n =
             @ List.concat
                 (List.init ~len:n ~f:(fun l ->
                      if l < k
-                     then [ Local_get fp; Local_get i; i32 2; i32_shl; i32_add ]
-                          @ [ Load (I32_load, 4 * (l + 1)) ]
+                     then
+                       [ Local_get fp; Local_get i; i32 2; i32_shl; i32_add ]
+                       @ [ Load (I32_load, 4 * (l + 1)) ]
                      else [ val_unit ]))
             @ [ Return_call (Printf.sprintf "camlc_last%d_%d" n k) ]
           , [] )
@@ -88,9 +94,7 @@ let apply_functions mc n =
     (get_sp env
     @ [ i32 (4 * (n + 1)); i32_sub; Local_tee fp ]
     @ stack_limit env
-    @ [ i32_lt_u
-      ; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], [])
-      ]
+    @ [ i32_lt_u; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], []) ]
     @ set_sp env [ Local_get fp ]
     @ List.concat
         (List.init ~len:(n + 1) ~f:(fun j ->
@@ -98,16 +102,20 @@ let apply_functions mc n =
     @ arity [ Local_get f ]
     @ [ i32 n
       ; i32_gt_s
-      ; If
-          ( None
-          , make_pap [ Local_get f ] [ i32 n ] [ Local_get fp; i32 4; i32_add ]
-          , [] )
+      ; If (None, make_pap [ Local_get f ] [ i32 n ] [ Local_get fp; i32 4; i32_add ], [])
       ]
     @ [ Local_get fp; i32 n ]
     @ call_v env "camlc_apply_prefix" 2
-    @ [ Local_tee i; i32 0; i32_lt_s; If (None, release @ make_exception_result (slot 0) @ [ Return ], []) ]
+    @ [ Local_tee i
+      ; i32 0
+      ; i32_lt_s
+      ; If (None, release @ make_exception_result (slot 0) @ [ Return ], [])
+      ]
     @ arity (slot 0)
-    @ [ i32 n; Local_get i; i32_sub; i32_gt_s
+    @ [ i32 n
+      ; Local_get i
+      ; i32_sub
+      ; i32_gt_s
       ; If
           ( None
           , make_pap
@@ -152,26 +160,26 @@ let cps_apply_functions mc m =
     @ set_sp env [ Local_get p ]
   in
   let direct = Printf.sprintf "camlc_direct_k%d" n in
-  if not (has_func mc.m direct)
-  then (
-    let ks = n + 2 in
-    let r = n + 3 in
-    let kk = n + 4 in
-    value_func
-      mc.m
-      direct
-      ~params:(n + 2)
-      ~locals:3
-      (check_overflow ks 1
-      @ [ Local_get ks; k; Store (I32_store, 0) ]
-      @ args
-      @ [ Local_get 0; Local_get 0; Load (I32_load, 0) ]
-      @ [ Call_indirect (value_type (n + 1)); Local_set r ]
-      @ set_sp env [ Local_get ks; i32 4; i32_add ]
-      @ is_exception_result [ Local_get r ]
-      @ [ If (None, [ Local_get r; Return ], []) ]
-      @ [ Local_get r; Local_get ks; Load (I32_load, 0); Local_tee kk ]
-      @ [ Local_get kk; Load (I32_load, 0); Return_call_indirect (value_type 2) ]));
+  (if not (has_func mc.m direct)
+   then
+     let ks = n + 2 in
+     let r = n + 3 in
+     let kk = n + 4 in
+     value_func
+       mc.m
+       direct
+       ~params:(n + 2)
+       ~locals:3
+       (check_overflow ks 1
+       @ [ Local_get ks; k; Store (I32_store, 0) ]
+       @ args
+       @ [ Local_get 0; Local_get 0; Load (I32_load, 0) ]
+       @ [ Call_indirect (value_type (n + 1)); Local_set r ]
+       @ set_sp env [ Local_get ks; i32 4; i32_add ]
+       @ is_exception_result [ Local_get r ]
+       @ [ If (None, [ Local_get r; Return ], []) ]
+       @ [ Local_get r; Local_get ks; Load (I32_load, 0); Local_tee kk ]
+       @ [ Local_get kk; Load (I32_load, 0); Return_call_indirect (value_type 2) ]));
   let call_cps = Printf.sprintf "camlc_call_cps%d" m in
   let c = n + 2 in
   value_func
@@ -183,7 +191,8 @@ let cps_apply_functions mc m =
     @ [ Global_get (got_func mc.m "camlc_no_cps"); i32_ne ]
     @ [ If
           ( None
-          , args @ [ k; Local_get 0; Local_get c; Return_call_indirect (value_type (m + 1)) ]
+          , args
+            @ [ k; Local_get 0; Local_get c; Return_call_indirect (value_type (m + 1)) ]
           , [] )
       ]
     @ all
@@ -198,7 +207,11 @@ let cps_apply_functions mc m =
     ~locals:2
     (thread env
     @ thread env
-    @ [ Load (I32_load, cps_depth_offset); i32 1; i32_sub; Store (I32_store, cps_depth_offset) ]
+    @ [ Load (I32_load, cps_depth_offset)
+      ; i32 1
+      ; i32_sub
+      ; Store (I32_store, cps_depth_offset)
+      ]
     @ thread env
     @ [ Load (I32_load, cps_depth_offset)
       ; i32 0
@@ -209,7 +222,9 @@ let cps_apply_functions mc m =
             :: List.concat
                  (List.init ~len:m ~f:(fun i ->
                       thread env
-                      @ [ Local_get (i + 1); Store (I32_store, bounce_args_offset + (4 * i)) ]))
+                      @ [ Local_get (i + 1)
+                        ; Store (I32_store, bounce_args_offset + (4 * i))
+                        ]))
             @ [ Local_get 0; i32 m ]
             @ call_v env "camlc_cps_bounce" 2
             @ [ Return ]
@@ -217,7 +232,8 @@ let cps_apply_functions mc m =
       ]
     @ check_overflow p m
     @ List.concat
-        (List.init ~len:m ~f:(fun i -> [ Local_get p; Local_get (i + 1); Store (I32_store, 4 * i) ]))
+        (List.init ~len:m ~f:(fun i ->
+             [ Local_get p; Local_get (i + 1); Store (I32_store, 4 * i) ]))
     @ [ Local_get 0; i32 n; Local_get p ]
     @ call_v env "camlc_applyv_cps" 3
     @ [ Local_set r ]
@@ -436,7 +452,9 @@ let f
   IntSet.iter (fun m -> cps_apply_functions mc m) out.cps_apply_arities;
   let open Lw_data in
   let globals_table =
-    table data (List.map global_list ~f:(fun x -> W_addr (Var.Hashtbl.find mc.global_offsets x)))
+    table
+      data
+      (List.map global_list ~f:(fun x -> W_addr (Var.Hashtbl.find mc.global_offsets x)))
   in
   let static_table = table data (List.rev_map data.static_list ~f:(fun o -> W_addr o)) in
   let strings l = table data (List.map l ~f:(fun s -> W_addr (c_string data s))) in
@@ -464,8 +482,9 @@ let f
     ~params:0
     ~locals:0
     (address plugin
-    @ [ Return_call (import_func m "camlc_load_plugin" { params = [ I32 ]; results = [ I32 ] }) ]
-    );
+    @ [ Return_call
+          (import_func m "camlc_load_plugin" { params = [ I32 ]; results = [ I32 ] })
+      ]);
   ignore env;
   export m "camlc_plugin_init" (`Func "camlc_plugin_init");
   let entry = words data [ W_fun "camlc_plugin_init" ] in

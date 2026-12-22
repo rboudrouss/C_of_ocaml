@@ -34,7 +34,9 @@ let interfaces imports =
           match String.Hashtbl.find_opt t name with
           | Some crc' when not (String.equal crc crc') ->
               failwith
-                (Printf.sprintf "c_of_ocaml: inconsistent assumptions over interface %s" name)
+                (Printf.sprintf
+                   "c_of_ocaml: inconsistent assumptions over interface %s"
+                   name)
           | _ -> String.Hashtbl.replace t name crc));
   List.sort
     ~cmp:(fun (a, _) (b, _) -> String.compare a b)

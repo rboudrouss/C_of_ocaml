@@ -2,8 +2,14 @@
 let n = 400
 
 let () =
-  let a = Array.init n (fun i -> Array.init n (fun j -> float ((i * 7 + j * 3) mod 17) /. 17.)) in
-  let b = Array.init n (fun i -> Array.init n (fun j -> float ((i * 5 + j * 11) mod 13) /. 13.)) in
+  let a =
+    Array.init n (fun i ->
+        Array.init n (fun j -> float (((i * 7) + (j * 3)) mod 17) /. 17.))
+  in
+  let b =
+    Array.init n (fun i ->
+        Array.init n (fun j -> float (((i * 5) + (j * 11)) mod 13) /. 13.))
+  in
   let c = Array.make_matrix n n 0. in
   for i = 0 to n - 1 do
     let ci = c.(i) and ai = a.(i) in

@@ -14,9 +14,11 @@ let () =
     r := mul (add (mul ~$2 !q) !r) k2;
     q := mul !q !k;
     t := mul !t k2;
-    if leq !q !r then begin
+    if leq !q !r
+    then begin
       let d = extract ~$3 in
-      if equal d (extract ~$4) then begin
+      if equal d (extract ~$4)
+      then begin
         Buffer.add_string buf (to_string d);
         incr i;
         r := mul ~$10 (sub !r (mul d !t));

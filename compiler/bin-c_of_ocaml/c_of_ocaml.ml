@@ -219,159 +219,161 @@ let compile
         close_out oc
     | `Split _ -> assert false)
   else
-  let ic = open_in_bin input_file in
-  let input = Parse_bytecode.from_channel ic in
-  let mode =
-    match input with
-    | `Exe -> if dynlink then `Dynlink else `Program
-    | `Cmo _ | `Cma _ -> `Plugin
-  in
-  (* Backtraces with locations by default when the bytecode has debug
+    let ic = open_in_bin input_file in
+    let input = Parse_bytecode.from_channel ic in
+    let mode =
+      match input with
+      | `Exe -> if dynlink then `Dynlink else `Program
+      | `Cmo _ | `Cma _ -> `Plugin
+    in
+    (* Backtraces with locations by default when the bytecode has debug
      events (ocamlc -g) *)
-  let debug_info =
-    match debug_info with
-    | Some d -> d
-    | None -> (
-        match input with
-        | `Exe -> Parse_bytecode.has_debug_section ic
-        | `Cmo unit -> unit.Cmo_format.cu_debug <> 0
-        | `Cma lib ->
-            List.exists lib.Cmo_format.lib_units ~f:(fun u -> u.Cmo_format.cu_debug <> 0))
-  in
-  if debug_info then Config.Flag.enable "debuginfo";
-  let t = Timer.make () in
-  let one =
-    match input with
-    | `Exe ->
-        (* With --dynlink, all the compilation units are registered by name *)
-        let parse ~link_info =
-          seek_in ic 0;
-          Parse_bytecode.from_exe
-            ~includes:[]
-            ~include_cmis:false
-            ~link_info
-            ~linkall:dynlink
-            ~debug:debug_info
-            ic
-        in
-        let one = parse ~link_info:false in
-        (* The sections of the bytecode executable read by the toplevel
+    let debug_info =
+      match debug_info with
+      | Some d -> d
+      | None -> (
+          match input with
+          | `Exe -> Parse_bytecode.has_debug_section ic
+          | `Cmo unit -> unit.Cmo_format.cu_debug <> 0
+          | `Cma lib ->
+              List.exists lib.Cmo_format.lib_units ~f:(fun u ->
+                  u.Cmo_format.cu_debug <> 0))
+    in
+    if debug_info then Config.Flag.enable "debuginfo";
+    let t = Timer.make () in
+    let one =
+      match input with
+      | `Exe ->
+          (* With --dynlink, all the compilation units are registered by name *)
+          let parse ~link_info =
+            seek_in ic 0;
+            Parse_bytecode.from_exe
+              ~includes:[]
+              ~include_cmis:false
+              ~link_info
+              ~linkall:dynlink
+              ~debug:debug_info
+              ic
+          in
+          let one = parse ~link_info:false in
+          (* The sections of the bytecode executable read by the toplevel
            (Symtable.init_toplevel) are linked in as data, if the program
            reads them *)
-        if uses_primitive one.code "caml_dynlink_get_bytecode_sections"
-           || uses_primitive one.code "caml_get_section_table"
-        then parse ~link_info:true
-        else one
-    | `Cmo unit -> Parse_bytecode.from_cmo ~debug:debug_info unit ic
-    | `Cma lib -> Parse_bytecode.from_cma ~debug:debug_info lib ic
-  in
-  (* The interfaces the program or the plugin is compiled against, checked
-     when a plugin is loaded *)
-  let interfaces =
-    let imports =
-      match input, mode with
-      | `Exe, `Dynlink -> Parse_bytecode.read_crcs ic
-      | `Exe, (`Program | `Plugin) -> []
-      | `Cmo unit, _ -> Ocaml_compiler.Cmo_format.imports unit
-      | `Cma lib, _ ->
-          List.concat_map lib.Cmo_format.lib_units ~f:Ocaml_compiler.Cmo_format.imports
+          if
+            uses_primitive one.code "caml_dynlink_get_bytecode_sections"
+            || uses_primitive one.code "caml_get_section_table"
+          then parse ~link_info:true
+          else one
+      | `Cmo unit -> Parse_bytecode.from_cmo ~debug:debug_info unit ic
+      | `Cma lib -> Parse_bytecode.from_cma ~debug:debug_info lib ic
     in
-    Lwasm_of_ocaml_compiler.Lw_compile.interfaces imports
-  in
-  close_in ic;
-  if times () then Format.eprintf "  parsing: %a@." Timer.print t;
-  (* Little of what each phase allocates is still live at its end: without a
+    (* The interfaces the program or the plugin is compiled against, checked
+     when a plugin is loaded *)
+    let interfaces =
+      let imports =
+        match input, mode with
+        | `Exe, `Dynlink -> Parse_bytecode.read_crcs ic
+        | `Exe, (`Program | `Plugin) -> []
+        | `Cmo unit, _ -> Ocaml_compiler.Cmo_format.imports unit
+        | `Cma lib, _ ->
+            List.concat_map lib.Cmo_format.lib_units ~f:Ocaml_compiler.Cmo_format.imports
+      in
+      Lwasm_of_ocaml_compiler.Lw_compile.interfaces imports
+    in
+    close_in ic;
+    if times () then Format.eprintf "  parsing: %a@." Timer.print t;
+    (* Little of what each phase allocates is still live at its end: without a
      compaction, the next phase would grow the heap further *)
-  Gc.compact ();
-  memory ();
-  let manifest_file =
-    match manifest_file, output with
-    | Some f, _ -> Some f
-    | None, `Split (dir, _) -> Some (Filename.concat dir "manifest")
-    | None, `File _ -> None
-  in
-  (* Whether the code performs effects out of its dead code, Stdlib.Effect
+    Gc.compact ();
+    memory ();
+    let manifest_file =
+      match manifest_file, output with
+      | Some f, _ -> Some f
+      | None, `Split (dir, _) -> Some (Filename.concat dir "manifest")
+      | None, `File _ -> None
+    in
+    (* Whether the code performs effects out of its dead code, Stdlib.Effect
      linked with -linkall for instance. The compilation units of a program
      compiled with --dynlink are all registered for its plugins: not roots
      here, or Stdlib.Effect would always count. Those of a plugin are, as the
      plugins loaded after it may use them *)
-  let performs_effects =
-    let needed =
-      Option.is_some manifest_file
-      ||
-      match effects, mode with
-      | None, (`Program | `Dynlink) -> not (Config.Flag.cps_recursions ())
-      | Some _, _ | None, `Plugin -> false
-    in
-    if
-      (not needed)
-      || Ocaml_version.compare Ocaml_version.current [ 5; 0 ] < 0
-      || not (uses_effects one.code)
-    then false
-    else
-      let p =
-        match mode with
-        | `Dynlink -> without_registrations one.code
-        | `Program | `Plugin -> one.code
+    let performs_effects =
+      let needed =
+        Option.is_some manifest_file
+        ||
+        match effects, mode with
+        | None, (`Program | `Dynlink) -> not (Config.Flag.cps_recursions ())
+        | Some _, _ | None, `Plugin -> false
       in
-      uses_effects (fst (Deadcode.f (Pure_fun.f p) p))
-  in
-  Config.set_effects_backend
-    (match effects, mode with
-    | Some e, _ -> e
-    | None, (`Program | `Dynlink | `Plugin) when Config.Flag.cps_recursions () ->
-        `Double_translation
-    | None, `Plugin ->
-        (* That of the program, which its host gives *)
-        `Disabled
-    | None, (`Program | `Dynlink) ->
-        (* Effect handlers in dead code only do not need the double
+      if
+        (not needed)
+        || Ocaml_version.compare Ocaml_version.current [ 5; 0 ] < 0
+        || not (uses_effects one.code)
+      then false
+      else
+        let p =
+          match mode with
+          | `Dynlink -> without_registrations one.code
+          | `Program | `Plugin -> one.code
+        in
+        uses_effects (fst (Deadcode.f (Pure_fun.f p) p))
+    in
+    Config.set_effects_backend
+      (match effects, mode with
+      | Some e, _ -> e
+      | None, (`Program | `Dynlink | `Plugin) when Config.Flag.cps_recursions () ->
+          `Double_translation
+      | None, `Plugin ->
+          (* That of the program, which its host gives *)
+          `Disabled
+      | None, (`Program | `Dynlink) ->
+          (* Effect handlers in dead code only do not need the double
            translation, which doubles the size of the code. A program which
            performs no effect but whose plugins perform them through its
            functions needs --effects double-translation *)
-        if performs_effects then `Double_translation else `Disabled);
-  let optimized, global_flow_data =
-    Driver.optimize_for_wasm ~profile ~shapes:false one.code
-  in
-  Gc.compact ();
-  memory ();
-  let t = Timer.make () in
-  let p, closures = Closure_conversion.f optimized.program in
-  let c =
-    Generate.f
-      p
-      ~mode
-      ~interfaces
-      ~global_flow_data
-      ~deadcode_sentinel:optimized.deadcode_sentinel
-      ~debug_info
-      ~in_cps:optimized.in_cps
-      ~trampolined_calls:optimized.trampolined_calls
-      ~toplevel_chunk_size
-      ?part_size:
-        (match output with
-        | `File _ -> None
-        | `Split (_, size) -> Some size)
-      closures
-  in
-  if times () then Format.eprintf "  code generation: %a@." Timer.print t;
-  memory ();
-  (match output, c.files with
-  | `File name, [ c ] ->
-      let oc = open_out_bin name in
-      output_string oc c;
-      close_out oc
-  | `Split (dir, _), parts -> write_parts dir parts
-  | `File _, _ -> assert false);
-  Option.iter manifest_file ~f:(fun f ->
-      write_if_changed
-        f
-        (manifest
-           ~word_size
-           ~mode
-           ~debug_info
-           ~uses_effects:performs_effects
-           c.primitives))
+          if performs_effects then `Double_translation else `Disabled);
+    let optimized, global_flow_data =
+      Driver.optimize_for_wasm ~profile ~shapes:false one.code
+    in
+    Gc.compact ();
+    memory ();
+    let t = Timer.make () in
+    let p, closures = Closure_conversion.f optimized.program in
+    let c =
+      Generate.f
+        p
+        ~mode
+        ~interfaces
+        ~global_flow_data
+        ~deadcode_sentinel:optimized.deadcode_sentinel
+        ~debug_info
+        ~in_cps:optimized.in_cps
+        ~trampolined_calls:optimized.trampolined_calls
+        ~toplevel_chunk_size
+        ?part_size:
+          (match output with
+          | `File _ -> None
+          | `Split (_, size) -> Some size)
+        closures
+    in
+    if times () then Format.eprintf "  code generation: %a@." Timer.print t;
+    memory ();
+    (match output, c.files with
+    | `File name, [ c ] ->
+        let oc = open_out_bin name in
+        output_string oc c;
+        close_out oc
+    | `Split (dir, _), parts -> write_parts dir parts
+    | `File _, _ -> assert false);
+    Option.iter manifest_file ~f:(fun f ->
+        write_if_changed
+          f
+          (manifest
+             ~word_size
+             ~mode
+             ~debug_info
+             ~uses_effects:performs_effects
+             c.primitives))
 
 (* The combinations of options which c_of_ocaml refuses, whatever the
    input: checked before reading it, and by --check *)
@@ -401,8 +403,8 @@ let () =
   let spec =
     [ ( "-o"
       , Arg.String (fun s -> output_file := Some s)
-      , "FILE Write the C code to FILE (for a plugin, wasm code if FILE ends with \
-         .wasm)" )
+      , "FILE Write the C code to FILE (for a plugin, wasm code if FILE ends with .wasm)"
+      )
     ; ( "--split"
       , Arg.String (fun s -> split_dir := Some s)
       , "DIR Write the C code to several files, which can be compiled separately: \

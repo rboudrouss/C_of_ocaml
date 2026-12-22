@@ -15,15 +15,37 @@ let alu =
   "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
 
 let iub =
-  [| 'a', 0.27; 'c', 0.12; 'g', 0.12; 't', 0.27; 'B', 0.02; 'D', 0.02; 'H', 0.02
-   ; 'K', 0.02; 'M', 0.02; 'N', 0.02; 'R', 0.02; 'S', 0.02; 'V', 0.02; 'W', 0.02
-   ; 'Y', 0.02 |]
+  [| 'a', 0.27
+   ; 'c', 0.12
+   ; 'g', 0.12
+   ; 't', 0.27
+   ; 'B', 0.02
+   ; 'D', 0.02
+   ; 'H', 0.02
+   ; 'K', 0.02
+   ; 'M', 0.02
+   ; 'N', 0.02
+   ; 'R', 0.02
+   ; 'S', 0.02
+   ; 'V', 0.02
+   ; 'W', 0.02
+   ; 'Y', 0.02
+  |]
 
-let homosapiens = [| 'a', 0.3029549426680; 'c', 0.1979883004921; 'g', 0.1975473066391; 't', 0.3015094502008 |]
+let homosapiens =
+  [| 'a', 0.3029549426680
+   ; 'c', 0.1979883004921
+   ; 'g', 0.1975473066391
+   ; 't', 0.3015094502008
+  |]
 
 let cumulative a =
   let p = ref 0.0 in
-  Array.map (fun (c, q) -> p := !p +. q; c, !p) a
+  Array.map
+    (fun (c, q) ->
+      p := !p +. q;
+      c, !p)
+    a
 
 let width = 60
 
@@ -49,7 +71,9 @@ let random_seq b table n =
     for _ = 1 to l do
       let r = random 1.0 in
       let i = ref 0 in
-      while r >= snd table.(!i) do incr i done;
+      while r >= snd table.(!i) do
+        incr i
+      done;
       Buffer.add_char b (fst table.(!i))
     done;
     Buffer.add_char b '\n';
@@ -86,7 +110,9 @@ let () =
     (fun k ->
       let h = count k in
       let l = Hashtbl.fold (fun k v acc -> (k, !v) :: acc) h [] in
-      let l = List.sort (fun (k1, a) (k2, b) -> if a <> b then compare b a else compare k1 k2) l in
+      let l =
+        List.sort (fun (k1, a) (k2, b) -> if a <> b then compare b a else compare k1 k2) l
+      in
       let total = float (String.length seq - k + 1) in
       List.iter (fun (k, v) -> Printf.printf "%s %.3f\n" k (100. *. float v /. total)) l;
       print_newline ())

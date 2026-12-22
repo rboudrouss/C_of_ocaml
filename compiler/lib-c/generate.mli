@@ -73,7 +73,11 @@ type prepared =
   ; global_list : Code.Var.t list
   ; constants : Code.constant Code.Var.Hashtbl.t
   ; functions :
-      (Code.Var.t * Code.Var.t list * Code.cont * (Code.Var.t * C_translate.location) list * bool)
+      (Code.Var.t
+      * Code.Var.t list
+      * Code.cont
+      * (Code.Var.t * C_translate.location) list
+      * bool)
       list
   ; functions_max_arity : int
   ; data_refs : Code.Var.Set.t

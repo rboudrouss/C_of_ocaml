@@ -16,7 +16,6 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  *)
 
-
 open! Stdlib
 open Code
 open Lw_wasm
@@ -75,7 +74,10 @@ let key l =
          | W_host_fun s -> "g" ^ s))
 
 let block t ~tag fields =
-  let l = W_int (Lw_rt.header ~wosize:(List.length fields) ~tag ~color:Lw_rt.static_color) :: fields in
+  let l =
+    W_int (Lw_rt.header ~wosize:(List.length fields) ~tag ~color:Lw_rt.static_color)
+    :: fields
+  in
   let k = key l in
   match String.Hashtbl.find_opt t.blocks k with
   | Some off -> off
@@ -101,8 +103,7 @@ let int64_words i =
 let rec constant t c =
   match c with
   | Int i ->
-      W_int
-        (Int64.to_int32 (Int64.add (Int64.shift_left (Targetint.to_int64 i) 1) 1L))
+      W_int (Int64.to_int32 (Int64.add (Int64.shift_left (Targetint.to_int64 i) 1) 1L))
   | _ -> (
       let h = Hashtbl.hash c in
       let l = Int.Hashtbl.find_opt t.constants h |> Option.value ~default:[] in
@@ -120,14 +121,14 @@ and block_constant t c =
       block t ~tag:Obj.string_tag (words_of_bytes s)
   | Float f -> block t ~tag:Obj.double_tag (int64_words f)
   | Float_array (a, _) ->
-      block
-        t
-        ~tag:Obj.double_array_tag
-        (List.concat_map (Array.to_list a) ~f:int64_words)
+      block t ~tag:Obj.double_array_tag (List.concat_map (Array.to_list a) ~f:int64_words)
   | Int64 i -> block t ~tag:Obj.custom_tag (W_host "caml_int64_ops" :: int64_words i)
   | Int32 i -> block t ~tag:Obj.custom_tag [ W_host "caml_int32_ops"; W_int i ]
   | NativeInt i ->
-      block t ~tag:Obj.custom_tag [ W_host "caml_nativeint_ops"; W_int (Int64.to_int32 i) ]
+      block
+        t
+        ~tag:Obj.custom_tag
+        [ W_host "caml_nativeint_ops"; W_int (Int64.to_int32 i) ]
   | Tuple (tag, a, _, _) ->
       block t ~tag (Array.to_list (Array.map a ~f:(fun c -> constant t c)))
   | Float32 _ -> failwith "c_of_ocaml: float32 constants are not supported"

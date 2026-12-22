@@ -46,8 +46,7 @@ let fun_ptr mc name = Lw_data.word_code mc.data (Lw_data.W_fun name)
 let value_type n = { params = List.init ~len:n ~f:(fun _ -> I32); results = [ I32 ] }
 
 let fun_type mc f =
-  { params =
-      List.map (Var.Hashtbl.find mc.out.fun_reprs f) ~f:wasm_type @ [ I32 ]
+  { params = List.map (Var.Hashtbl.find mc.out.fun_reprs f) ~f:wasm_type @ [ I32 ]
   ; results = [ wasm_type (Var.Hashtbl.find mc.out.fun_returns f) ]
   }
 
@@ -72,57 +71,57 @@ let segment_thunk mc ret args =
       (repr_letter ret)
       (String.concat ~sep:"" (List.map args ~f:(fun r -> String.make 1 (repr_letter r))))
   in
-  if not (has_func mc.m name)
-  then (
-    let env = module_env mc in
-    add_func
-      mc.m
-      { f_name = name
-      ; f_type = { params = []; results = [] }
-      ; f_locals = []
-      ; f_body =
-          thread env
-          @ List.concat
-              (List.mapi args ~f:(fun i r ->
-                   thread env @ [ Load (load_of r, seg_offset (i + 1)) ]))
-          @ thread env
-          @ [ Load (I32_load, seg_fn_offset)
-            ; Call_indirect
-                { params = List.map args ~f:wasm_type; results = [ wasm_type ret ] }
-            ; Store (store_of ret, seg_offset 0)
-            ]
-      });
+  (if not (has_func mc.m name)
+   then
+     let env = module_env mc in
+     add_func
+       mc.m
+       { f_name = name
+       ; f_type = { params = []; results = [] }
+       ; f_locals = []
+       ; f_body =
+           thread env
+           @ List.concat
+               (List.mapi args ~f:(fun i r ->
+                    thread env @ [ Load (load_of r, seg_offset (i + 1)) ]))
+           @ thread env
+           @ [ Load (I32_load, seg_fn_offset)
+             ; Call_indirect
+                 { params = List.map args ~f:wasm_type; results = [ wasm_type ret ] }
+             ; Store (store_of ret, seg_offset 0)
+             ]
+       });
   name
 
 let cps_stack_helper mc n =
   let name = Printf.sprintf "camlc_c_%d" n in
-  if not (has_func mc.m name)
-  then (
-    let env = { m = mc.m; locals = { next = n + 1; types = [] } } in
-    let args = fresh env I32 in
-    let r = fresh env I32 in
-    let body =
-          get_sp env
-          @ [ i32 (4 * n); i32_sub; Local_tee args ]
-          @ stack_limit env
-          @ [ i32_lt_u; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], []) ]
-          @ set_sp env [ Local_get args ]
-          @ List.concat
-              (List.init ~len:n ~f:(fun i ->
-                   [ Local_get args; Local_get (i + 1); Store (I32_store, 4 * i) ]))
-          @ [ Local_get 0; i32 n; Local_get args ]
-          @ call_v env "camlc_cps_stack" 3
-          @ [ Local_set r ]
-          @ set_sp env [ Local_get args; i32 (4 * n); i32_add ]
-          @ [ Local_get r ]
-    in
-    add_func
-      mc.m
-      { f_name = name
-      ; f_type = value_type (n + 1)
-      ; f_locals = List.rev env.locals.types
-      ; f_body = body
-      });
+  (if not (has_func mc.m name)
+   then
+     let env = { m = mc.m; locals = { next = n + 1; types = [] } } in
+     let args = fresh env I32 in
+     let r = fresh env I32 in
+     let body =
+       get_sp env
+       @ [ i32 (4 * n); i32_sub; Local_tee args ]
+       @ stack_limit env
+       @ [ i32_lt_u; If (None, call_v env "camlc_stack_overflow" 0 @ [ Return ], []) ]
+       @ set_sp env [ Local_get args ]
+       @ List.concat
+           (List.init ~len:n ~f:(fun i ->
+                [ Local_get args; Local_get (i + 1); Store (I32_store, 4 * i) ]))
+       @ [ Local_get 0; i32 n; Local_get args ]
+       @ call_v env "camlc_cps_stack" 3
+       @ [ Local_set r ]
+       @ set_sp env [ Local_get args; i32 (4 * n); i32_add ]
+       @ [ Local_get r ]
+     in
+     add_func
+       mc.m
+       { f_name = name
+       ; f_type = value_type (n + 1)
+       ; f_locals = List.rev env.locals.types
+       ; f_body = body
+       });
   name
 
 type st =
@@ -170,14 +169,14 @@ let set_length st x =
 
 let set st x e =
   (match location st.c x with
-  | Some Local -> (
-      match Var.Hashtbl.find_opt st.c.slots x with
-      | Some i ->
-          [ Local_get st.fp ] @ e @ [ Local_tee (local st x); Store (I32_store, 4 * i) ]
-      | None -> e @ [ Local_set (local st x) ])
-  | Some (Global _) -> global_address st x @ e @ [ Store (I32_store, 0) ]
-  | Some (Env _ | Sibling _ | Static _) | None ->
-      failwith (Format.asprintf "c_of_ocaml: variable %a is not local" Var.print x))
+    | Some Local -> (
+        match Var.Hashtbl.find_opt st.c.slots x with
+        | Some i ->
+            [ Local_get st.fp ] @ e @ [ Local_tee (local st x); Store (I32_store, 4 * i) ]
+        | None -> e @ [ Local_set (local st x) ])
+    | Some (Global _) -> global_address st x @ e @ [ Store (I32_store, 0) ]
+    | Some (Env _ | Sibling _ | Static _) | None ->
+        failwith (Format.asprintf "c_of_ocaml: variable %a is not local" Var.print x))
   @ set_length st x
 
 let reload st l =
@@ -226,7 +225,8 @@ let prim_arg st a =
       { Lw_prim.a_typ = Typing.var_type st.c.out.types x
       ; a_const = None
       ; get = (fun r -> as_repr st r x)
-      ; length = Option.map (Var.Hashtbl.find_opt st.lengths x) ~f:(fun l -> [ Local_get l ])
+      ; length =
+          Option.map (Var.Hashtbl.find_opt st.lengths x) ~f:(fun l -> [ Local_get l ])
       }
   | Pc c ->
       { Lw_prim.a_typ = Typing.constant_type c
@@ -250,7 +250,8 @@ let define st x r e =
 
 let pop_frame st = set_sp st.e [ Local_get st.fp; i32 (4 * st.frame_size); i32_add ]
 
-let return_ st e = if not st.c.framed then e @ [ Return ] else e @ pop_frame st @ [ Return ]
+let return_ st e =
+  if not st.c.framed then e @ [ Return ] else e @ pop_frame st @ [ Return ]
 
 let raise_ st br traps e =
   match traps with
@@ -468,7 +469,8 @@ let apply st x ~f ~args ~exact =
   | Known_direct _ -> failwith "c_of_ocaml: CPS calls are not supported"
   | Unknown when is_cps_call st.c x ->
       out_cps_apply_arity st.c.out n;
-      ( Direct (Printf.sprintf (if exact then "camlc_call_cps%d" else "camlc_apply_cps%d") n)
+      ( Direct
+          (Printf.sprintf (if exact then "camlc_call_cps%d" else "camlc_apply_cps%d") n)
       , fe @ List.concat args )
   | Unknown ->
       if exact
@@ -530,9 +532,7 @@ let translate_direct_cps_call st br x g ~f ~args ~exact =
   let ks = fresh st.e I32 in
   let kk = fresh st.e I32 in
   let pop =
-    if not st.c.framed
-    then if k > 0 then shadow_free st st.bx k else []
-    else pop_frame st
+    if not st.c.framed then if k > 0 then shadow_free st st.bx k else [] else pop_frame st
   in
   prelude
   @ List.concat_map temps ~f:snd
@@ -558,28 +558,28 @@ let translate_tail_call st br x ~f ~args ~exact =
   match callee st.c x ~f ~exact with
   | Known_direct g -> translate_direct_cps_call st br x g ~f ~args ~exact
   | Known _ | Unknown ->
-  let k, prelude = boxing_prelude st br [] x ~f ~args ~exact in
-  let kind = callee st.c x ~f ~exact in
-  let target, args = apply st x ~f ~args ~exact in
-  let ret =
-    match kind with
-    | Known g -> Var.Hashtbl.find st.c.out.fun_returns g
-    | Known_direct _ | Unknown -> Value
-  in
-  if (not (repr_equal ret st.c.ret)) && repr_equal st.c.ret Value
-  then failwith "c_of_ocaml: an unboxed result would need to be boxed";
-  let pop =
-    if not st.c.framed
-    then if k > 0 then shadow_free st st.bx k else []
-    else pop_frame st
-  in
-  prelude
-  @ args
-  @ pop
-  @
-  if repr_equal ret st.c.ret
-  then tail_call_target target
-  else call_target target @ unbox st.c.ret [] @ [ Return ]
+      let k, prelude = boxing_prelude st br [] x ~f ~args ~exact in
+      let kind = callee st.c x ~f ~exact in
+      let target, args = apply st x ~f ~args ~exact in
+      let ret =
+        match kind with
+        | Known g -> Var.Hashtbl.find st.c.out.fun_returns g
+        | Known_direct _ | Unknown -> Value
+      in
+      if (not (repr_equal ret st.c.ret)) && repr_equal st.c.ret Value
+      then failwith "c_of_ocaml: an unboxed result would need to be boxed";
+      let pop =
+        if not st.c.framed
+        then if k > 0 then shadow_free st st.bx k else []
+        else pop_frame st
+      in
+      prelude
+      @ args
+      @ pop
+      @
+      if repr_equal ret st.c.ret
+      then tail_call_target target
+      else call_target target @ unbox st.c.ret [] @ [ Return ]
 
 let poll st ~on_exn vars =
   let n = List.length vars in
@@ -588,7 +588,8 @@ let poll st ~on_exn vars =
   @ [ If
         ( None
         , Hint false
-          :: (if n = 0
+          ::
+          (if n = 0
            then []
            else
              get_sp st.e
@@ -646,12 +647,15 @@ let translate_instr st br traps (i : Code.instr) =
             let wosize = Array.length a * 2 in
             (if wosize <= 256
              then alloc_small st.e ~wosize ~tag
-             else [ i32 wosize; i32 tag ] @ call st.e "caml_alloc_shr" [ I32; I32 ] [ I32 ])
+             else
+               [ i32 wosize; i32 tag ] @ call st.e "caml_alloc_shr" [ I32; I32 ] [ I32 ])
             @ [ Local_set st.b ]
             @ reload st (Array.to_list a)
             @ List.concat
                 (List.mapi (Array.to_list a) ~f:(fun i y ->
-                     [ Local_get st.b ] @ as_repr st Double y @ [ Store (F64_store, 8 * i) ]))
+                     [ Local_get st.b ]
+                     @ as_repr st Double y
+                     @ [ Store (F64_store, 8 * i) ]))
             @ set st x [ Local_get st.b ]
           else
             alloc_block
@@ -661,7 +665,8 @@ let translate_instr st br traps (i : Code.instr) =
               ~prefix:[]
               (List.map (Array.to_list a) ~f:(fun y -> as_value st y))
             @ set st x [ Local_get st.b ]
-      | Field (y, i, (Non_float | Immediate)) -> define st x Value (field (as_value st y) i)
+      | Field (y, i, (Non_float | Immediate)) ->
+          define st x Value (field (as_value st y) i)
       | Field (y, i, Float) ->
           define st x Double (as_value st y @ [ Load (F64_load, 8 * i) ])
       | Closure _ -> translate_closure st x
@@ -680,7 +685,9 @@ let translate_instr st br traps (i : Code.instr) =
               shadow_alloc st br traps argv n
               @ List.concat
                   (List.mapi args ~f:(fun i a ->
-                       [ Local_get argv ] @ a.Lw_prim.get Value @ [ Store (I32_store, 4 * i) ]))
+                       [ Local_get argv ]
+                       @ a.Lw_prim.get Value
+                       @ [ Store (I32_store, 4 * i) ]))
               @ primitive_address st.e.m name ~arity:n
               @ [ Local_get argv; i32 n ]
               @ call_v st.e "camlc_ccallv" 3
@@ -689,7 +696,10 @@ let translate_instr st br traps (i : Code.instr) =
               @ check_exn st br traps
               @ define st x Value [ Local_get st.r ]
           | Checked e ->
-              e @ [ Local_set st.r ] @ check_exn st br traps @ define st x Value [ Local_get st.r ]
+              e
+              @ [ Local_set st.r ]
+              @ check_exn st br traps
+              @ define st x Value [ Local_get st.r ]
           | Guarded (check, r, e) -> (
               match List.rev check with
               | If (Some I32, raise, [ I32_const 1l ]) :: cond when List.is_empty traps ->
@@ -700,7 +710,8 @@ let translate_instr st br traps (i : Code.instr) =
                   List.rev cond
                   @ [ If (None, raise @ [ Local_set st.r ] @ check_exn st br traps, []) ]
                   @ define st x r e
-              | _ -> check @ [ Local_set st.r ] @ check_exn st br traps @ define st x r e))
+              | _ -> check @ [ Local_set st.r ] @ check_exn st br traps @ define st x r e)
+          )
       | Prim (p, args) -> (
           let args = List.map args ~f:(fun a -> (prim_arg st a).get Value) in
           let plain e = define st x Value e in
@@ -768,7 +779,8 @@ let translate_last st br traps (last : Code.last) =
         if k < 0
         then
           long_val (as_value st x)
-          @ [ Br_table (Array.to_list (Array.sub labels ~pos:0 ~len:(n - 1)), labels.(n - 1))
+          @ [ Br_table
+                (Array.to_list (Array.sub labels ~pos:0 ~len:(n - 1)), labels.(n - 1))
             ]
         else [ Block (labels.(k), None, nest (k - 1)) ] @ branch_to st br conts.(k)
       in
@@ -848,9 +860,10 @@ let osr_entries ~fn ~name blocks (ctx : fctx) live_in pc =
   Addr.Set.fold
     (fun h acc ->
       let n = size h in
-      if List.is_empty (Addr.Hashtbl.find ctx.traps h)
-         && (not (Addr.Set.mem h !recursive))
-         && n <= !budget
+      if
+        List.is_empty (Addr.Hashtbl.find ctx.traps h)
+        && (not (Addr.Set.mem h !recursive))
+        && n <= !budget
       then (
         budget := !budget - n;
         let block = Addr.Map.find h blocks in
@@ -947,7 +960,10 @@ let rec translate_function
       | _ -> ());
   each_instr (fun i ->
       match i with
-      | Let (_, Prim (Extern (("caml_check_bound" | "caml_check_bound_float"), _), Pv x :: _))
+      | Let
+          ( _
+          , Prim (Extern (("caml_check_bound" | "caml_check_bound_float"), _), Pv x :: _)
+          )
         when Var.Hashtbl.mem defined x
              && repr_equal (var_repr ctx x) Value
              && not (Var.Hashtbl.mem st.lengths x) ->
@@ -1084,8 +1100,7 @@ let rec translate_function
           ; i32_le_s
           ; If
               ( None
-              , Hint false
-                :: List.map osr_params ~f:(fun x -> Local_get (local st x))
+              , (Hint false :: List.map osr_params ~f:(fun x -> Local_get (local st x)))
                 @ (if List.is_empty env then [] else [ Local_get (nparams - 1) ])
                 @ (if ctx.framed then pop_frame st else [])
                 @ [ Return_call osr_name ]
@@ -1219,8 +1234,8 @@ let rec translate_function
     { f_name = name
     ; f_type =
         { params =
-            List.map params ~f:(fun x -> wasm_type (var_repr ctx x))
-            @ if List.is_empty env then [] else [ I32 ]
+            (List.map params ~f:(fun x -> wasm_type (var_repr ctx x))
+            @ if List.is_empty env then [] else [ I32 ])
         ; results = [ wasm_type ctx.ret ]
         }
     ; f_locals = List.rev e.locals.types

@@ -87,77 +87,149 @@ type instr =
   | Hint of bool
 
 let i32_eqz = Op 0x45
+
 let i32_eq = Op 0x46
+
 let i32_ne = Op 0x47
+
 let i32_lt_s = Op 0x48
+
 let i32_lt_u = Op 0x49
+
 let i32_gt_s = Op 0x4a
+
 let i32_gt_u = Op 0x4b
+
 let i32_le_s = Op 0x4c
+
 let i32_le_u = Op 0x4d
+
 let i32_ge_s = Op 0x4e
+
 let i32_ge_u = Op 0x4f
+
 let i64_eqz = Op 0x50
+
 let i64_eq = Op 0x51
+
 let i64_ne = Op 0x52
+
 let i64_lt_s = Op 0x53
+
 let i64_gt_s = Op 0x55
+
 let i64_le_s = Op 0x57
+
 let i64_ge_s = Op 0x59
+
 let f64_eq = Op 0x61
+
 let f64_ne = Op 0x62
+
 let f64_lt = Op 0x63
+
 let f64_gt = Op 0x64
+
 let f64_le = Op 0x65
+
 let f64_ge = Op 0x66
+
 let i32_add = Op 0x6a
+
 let i32_sub = Op 0x6b
+
 let i32_mul = Op 0x6c
+
 let i32_div_s = Op 0x6d
+
 let i32_div_u = Op 0x6e
+
 let i32_rem_s = Op 0x6f
+
 let i32_and = Op 0x71
+
 let i32_or = Op 0x72
+
 let i32_xor = Op 0x73
+
 let i32_shl = Op 0x74
+
 let i32_shr_s = Op 0x75
+
 let i32_shr_u = Op 0x76
+
 let i32_rotl = Op 0x77
+
 let i64_add = Op 0x7c
+
 let i64_sub = Op 0x7d
+
 let i64_mul = Op 0x7e
+
 let i64_div_s = Op 0x7f
+
 let i64_rem_s = Op 0x81
+
 let i64_and = Op 0x83
+
 let i64_or = Op 0x84
+
 let i64_xor = Op 0x85
+
 let i64_shl = Op 0x86
+
 let i64_shr_s = Op 0x87
+
 let i64_shr_u = Op 0x88
+
 let i64_rotl = Op 0x89
+
 let f64_abs = Op 0x99
+
 let f64_neg = Op 0x9a
+
 let f64_ceil = Op 0x9b
+
 let f64_floor = Op 0x9c
+
 let f64_trunc = Op 0x9d
+
 let f64_sqrt = Op 0x9f
+
 let f64_add = Op 0xa0
+
 let f64_sub = Op 0xa1
+
 let f64_mul = Op 0xa2
+
 let f64_div = Op 0xa3
+
 let f64_copysign = Op 0xa6
+
 let i32_wrap_i64 = Op 0xa7
+
 let i64_extend_i32_s = Op 0xac
+
 let i64_extend_i32_u = Op 0xad
+
 let f32_demote_f64 = Op 0xb6
+
 let f64_convert_i32_s = Op 0xb7
+
 let f64_convert_i64_s = Op 0xb9
+
 let f64_promote_f32 = Op 0xbb
+
 let i64_reinterpret_f64 = Op 0xbd
+
 let f64_reinterpret_i64 = Op 0xbf
+
 let i32_extend8_s = Op 0xc0
+
 let i32_extend16_s = Op 0xc1
+
 let i32_trunc_sat_f64_s = Op_fc 2
+
 let i64_trunc_sat_f64_s = Op_fc 6
 
 type import_desc =
@@ -210,8 +282,7 @@ let import m ~module_ ~name desc =
   | Some (_, _, d) ->
       if not (Poly.equal d desc)
       then
-        failwith
-          (Printf.sprintf "c_of_ocaml: %s imported with two different types" key)
+        failwith (Printf.sprintf "c_of_ocaml: %s imported with two different types" key)
   | None ->
       String.Hashtbl.add m.imports key (module_, name, desc);
       m.import_order <- key :: m.import_order);
@@ -305,7 +376,8 @@ let rec sleb64 b (n : int64) =
   let byte = Int64.to_int (Int64.logand n 0x7fL) in
   let n' = Int64.shift_right n 7 in
   if
-    (Int64.equal n' 0L && byte land 0x40 = 0) || (Int64.equal n' (-1L) && byte land 0x40 <> 0)
+    (Int64.equal n' 0L && byte land 0x40 = 0)
+    || (Int64.equal n' (-1L) && byte land 0x40 <> 0)
   then Buffer.add_char b (Char.chr byte)
   else (
     Buffer.add_char b (Char.chr (byte lor 0x80));
@@ -512,10 +584,12 @@ and instrs ctx b labels l = List.iter l ~f:(fun i -> instr ctx b labels i)
 
 let custom b name contents =
   let s = Buffer.create (Buffer.length contents + 16) in
-  Buffer.add_string s (let n = Buffer.create 16 in
-                       uleb n (String.length name);
-                       Buffer.add_string n name;
-                       Buffer.contents n);
+  Buffer.add_string
+    s
+    (let n = Buffer.create 16 in
+     uleb n (String.length name);
+     Buffer.add_string n name;
+     Buffer.contents n);
   Buffer.add_buffer s contents;
   section b 0 s
 
@@ -562,8 +636,11 @@ let coalesce_locals f =
     changed := false;
     List.iter !loops ~f:(fun (s, e) ->
         for i = 0 to nlocals - 1 do
-          if last.(i) >= 0 && first.(i) <= e && last.(i) >= s
-             && (first.(i) > s || last.(i) < e)
+          if
+            last.(i) >= 0
+            && first.(i) <= e
+            && last.(i) >= s
+            && (first.(i) > s || last.(i) < e)
           then (
             first.(i) <- min first.(i) s;
             last.(i) <- max last.(i) e;
@@ -602,10 +679,7 @@ let coalesce_locals f =
         | Local_tee l -> Local_tee (rename l)
         | i -> i)
   in
-  { f with
-    f_locals = List.map !slots ~f:(fun (_, t, _) -> t)
-  ; f_body = rewrite f.f_body
-  }
+  { f with f_locals = List.map !slots ~f:(fun (_, t, _) -> t); f_body = rewrite f.f_body }
 
 let encode m =
   let ctx =
@@ -631,7 +705,8 @@ let encode m =
           String.Hashtbl.add ctx.global_index key !nglobals;
           incr nglobals);
   let funcs =
-    List.rev_map m.func_order ~f:(fun n -> coalesce_locals (String.Hashtbl.find m.funcs n))
+    List.rev_map m.func_order ~f:(fun n ->
+        coalesce_locals (String.Hashtbl.find m.funcs n))
   in
   List.iter funcs ~f:(fun f ->
       ignore (type_index ctx f.f_type);

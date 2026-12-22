@@ -214,10 +214,7 @@ let zero_repr r =
 
 let is_young env a =
   a
-  @ [ Global_get (got_mem env.m "caml_minor_heaps_end")
-    ; Load (I32_load, 0)
-    ; i32_lt_u
-    ]
+  @ [ Global_get (got_mem env.m "caml_minor_heaps_end"); Load (I32_load, 0); i32_lt_u ]
   @ a
   @ [ Global_get (got_mem env.m "caml_minor_heaps_start")
     ; Load (I32_load, 0)
@@ -231,7 +228,14 @@ let modify env a v =
   a
   @ [ Local_set pa ]
   @ v
-  @ [ Local_set pv; Local_get pv; Local_get pa; Load (I32_load, 0); i32_and; i32 1; i32_and ]
+  @ [ Local_set pv
+    ; Local_get pv
+    ; Local_get pa
+    ; Load (I32_load, 0)
+    ; i32_and
+    ; i32 1
+    ; i32_and
+    ]
   @ [ If
         ( None
         , [ Local_get pa; Local_get pv; Store (I32_store, 0) ]

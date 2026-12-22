@@ -45,18 +45,16 @@ let f ~entry ~succs ~merge ~emit =
   let idom = Array.make (Array.length order) (-1) in
   idom.(0) <- 0;
   let rec intersect a b =
-    if a = b
-    then a
-    else if a > b
-    then intersect idom.(a) b
-    else intersect a idom.(b)
+    if a = b then a else if a > b then intersect idom.(a) b else intersect a idom.(b)
   in
   let changed = ref true in
   while !changed do
     changed := false;
     for i = 1 to Array.length order - 1 do
       let ps =
-        List.filter_map (Int.Hashtbl.find_all preds order.(i)) ~f:(fun p ->
+        List.filter_map
+          (Int.Hashtbl.find_all preds order.(i))
+          ~f:(fun p ->
             let j = index p in
             if idom.(j) >= 0 then Some j else None)
       in
@@ -78,8 +76,7 @@ let f ~entry ~succs ~merge ~emit =
           let j = index m in
           if j <= i
           then (
-            if not (dominates j i)
-            then failwith "c_of_ocaml: irreducible control flow";
+            if not (dominates j i) then failwith "c_of_ocaml: irreducible control flow";
             loop_header.(j) <- true)
           else forward_preds.(j) <- forward_preds.(j) + 1));
   let is_merge j = forward_preds.(j) > 1 || merge order.(j) in

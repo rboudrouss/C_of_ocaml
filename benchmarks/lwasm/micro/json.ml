@@ -1,8 +1,17 @@
 (* Yojson: build, print and parse a large JSON document *)
 let rec make d i =
   if d = 0
-  then `Assoc [ "id", `Int i; "name", `String (Printf.sprintf "item-%d" i); "v", `Float (float i /. 7.) ]
-  else `Assoc [ "level", `Int d; "children", `List (List.init 6 (fun j -> make (d - 1) ((i * 6) + j))) ]
+  then
+    `Assoc
+      [ "id", `Int i
+      ; "name", `String (Printf.sprintf "item-%d" i)
+      ; "v", `Float (float i /. 7.)
+      ]
+  else
+    `Assoc
+      [ "level", `Int d
+      ; "children", `List (List.init 6 (fun j -> make (d - 1) ((i * 6) + j)))
+      ]
 
 let rec sum = function
   | `Int i -> i

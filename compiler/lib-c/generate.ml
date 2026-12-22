@@ -312,29 +312,29 @@ let prepare
     analyze_functions out facts global_flow_info closures p.blocks functions);
   let functions =
     List.map functions ~f:(fun (f, params, cont) ->
-      let info = Var.Map.find f closures in
-      let startenv, positions = closure_layout info.Closure_conversion.functions in
-      let k =
-        let rec find l pos =
-          match l, pos with
-          | (g, _) :: _, pos :: _ when Var.equal g f -> pos
-          | _ :: r, _ :: rpos -> find r rpos
-          | _ -> assert false
+        let info = Var.Map.find f closures in
+        let startenv, positions = closure_layout info.Closure_conversion.functions in
+        let k =
+          let rec find l pos =
+            match l, pos with
+            | (g, _) :: _, pos :: _ when Var.equal g f -> pos
+            | _ :: r, _ :: rpos -> find r rpos
+            | _ -> assert false
+          in
+          find info.functions positions
         in
-        find info.functions positions
-      in
-      let env =
-        List.mapi info.free_variables ~f:(fun j x -> x, Env (startenv - k + j))
-        @ List.concat
-            (List.map2 info.functions positions ~f:(fun (g, _) pos ->
-                 (* The code refers to a function with two versions by the
+        let env =
+          List.mapi info.free_variables ~f:(fun j x -> x, Env (startenv - k + j))
+          @ List.concat
+              (List.map2 info.functions positions ~f:(fun (g, _) pos ->
+                   (* The code refers to a function with two versions by the
                     variable bound to its closure *)
-                 let l = Sibling (pos - k) in
-                 match Var.Map.find_opt g public_name with
-                 | Some x -> [ g, l; x, l ]
-                 | None -> [ g, l ]))
-      in
-      f, params, cont, env, List.is_empty info.free_variables)
+                   let l = Sibling (pos - k) in
+                   match Var.Map.find_opt g public_name with
+                   | Some x -> [ g, l; x, l ]
+                   | None -> [ g, l ]))
+        in
+        f, params, cont, env, List.is_empty info.free_variables)
   in
   { out
   ; facts

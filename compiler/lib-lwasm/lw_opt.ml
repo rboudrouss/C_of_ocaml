@@ -50,7 +50,10 @@ let caml_state = "GOT.mem.caml_state"
 let cache_globals ~fresh body =
   let uses = String.Hashtbl.create 8 in
   let use k =
-    String.Hashtbl.replace uses k (1 + Option.value ~default:0 (String.Hashtbl.find_opt uses k))
+    String.Hashtbl.replace
+      uses
+      k
+      (1 + Option.value ~default:0 (String.Hashtbl.find_opt uses k))
   in
   let rec count l =
     match l with
@@ -130,7 +133,10 @@ let peephole body =
   iter
     (function
       | Local_get l | Local_tee l ->
-          Int.Hashtbl.replace gets l (1 + Option.value ~default:0 (Int.Hashtbl.find_opt gets l))
+          Int.Hashtbl.replace
+            gets
+            l
+            (1 + Option.value ~default:0 (Int.Hashtbl.find_opt gets l))
       | _ -> ())
     body;
   let single l = Option.value ~default:0 (Int.Hashtbl.find_opt gets l) = 1 in
@@ -141,22 +147,39 @@ let peephole body =
         match fold op a b with
         | Some c -> push acc (I32_const c)
         | None -> i :: I32_const b :: I32_const a :: acc)
-    | Op ((0x6a | 0x6b) as op), I32_const b :: Op ((0x6a | 0x6b) as op') :: I32_const a :: acc ->
+    | ( Op ((0x6a | 0x6b) as op)
+      , I32_const b :: Op ((0x6a | 0x6b) as op') :: I32_const a :: acc ) ->
         let a = if op' = 0x6a then a else Int32.neg a in
         let c = if op = 0x6a then Int32.add a b else Int32.sub a b in
         if Int32.equal c 0l then acc else push (I32_const c :: acc) (Op 0x6a)
-    | Op 0x6a, (Local_get _ as x) :: I32_const a :: acc -> push (I32_const a :: x :: acc) (Op 0x6a)
-    | If (t, a, b), Op 0x47 :: I32_const 1l :: Op 0x72 :: I32_const 1l :: Op 0x74 :: I32_const 1l
-                    :: acc
+    | Op 0x6a, (Local_get _ as x) :: I32_const a :: acc ->
+        push (I32_const a :: x :: acc) (Op 0x6a)
+    | ( If (t, a, b)
+      , Op 0x47
+        :: I32_const 1l
+        :: Op 0x72
+        :: I32_const 1l
+        :: Op 0x74
+        :: I32_const 1l
+        :: acc )
       when boolean acc -> If (t, a, b) :: acc
-    | If (t, a, b), Op 0x46 :: I32_const 1l :: Op 0x72 :: I32_const 1l :: Op 0x74 :: I32_const 1l
-                    :: acc
+    | ( If (t, a, b)
+      , Op 0x46
+        :: I32_const 1l
+        :: Op 0x72
+        :: I32_const 1l
+        :: Op 0x74
+        :: I32_const 1l
+        :: acc )
       when boolean acc -> swapped_if t a b :: acc
     | Load (k, o), Op 0x6a :: I32_const c :: acc
       when Int32.compare c 0l >= 0 && o >= 0 && Int32.to_int c < 0x40000000 - o ->
         push acc (Load (k, o + Int32.to_int c))
-    | Store (k, o), ((Local_get _ | I32_const _ | F64_const _ | I64_const _) as v)
-                    :: Op 0x6a :: I32_const c :: acc
+    | ( Store (k, o)
+      , ((Local_get _ | I32_const _ | F64_const _ | I64_const _) as v)
+        :: Op 0x6a
+        :: I32_const c
+        :: acc )
       when Int32.compare c 0l >= 0 && o >= 0 && Int32.to_int c < 0x40000000 - o ->
         Store (k, o + Int32.to_int c) :: v :: acc
     | ( If (t, a, b)
