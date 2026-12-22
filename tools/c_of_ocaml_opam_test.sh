@@ -68,7 +68,7 @@ c_of_ocaml --version | grep -q "^$VERSION "
 # only the command and the files of the package
 opam show --list-files c_of_ocaml
 if opam show --list-files c_of_ocaml | grep -v '/c_of_ocaml\(\.exe\)\?$' |
-     grep -v '/\(lib\|doc\)/c_of_ocaml/' | grep -q .; then
+     grep -v '/\(lib\|doc\|share\)/c_of_ocaml/' | grep -q .; then
   echo "c_of_ocaml installs files out of its directories" >&2
   exit 1
 fi
