@@ -3,7 +3,9 @@ name: c_of_ocaml
 on:
   push:
     branches: [master]
+    paths-ignore: ['doc/**', '**.md']
   pull_request:
+    paths-ignore: ['doc/**', '**.md']
   workflow_dispatch:
 
 concurrency:

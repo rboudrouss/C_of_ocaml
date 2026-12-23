@@ -8,9 +8,11 @@ name: opam
 on:
   push:
     branches: [master]
+    paths-ignore: ['doc/**', '**.md']
     # the releases (tags named ocaml-emcc-* are not)
     tags: ['[0-9]*']
   pull_request:
+    paths-ignore: ['doc/**', '**.md']
   workflow_dispatch:
 
 concurrency:
