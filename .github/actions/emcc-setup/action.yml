@@ -13,14 +13,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/cache@v6
-      with:
-        path: ${{ env.EMSDK }}
-        key: emsdk-${{ runner.os }}-${{ env.EMSDK_VERSION }}
     - name: Install emsdk
       shell: bash
       run: |
-        [ -d "$EMSDK" ] || git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK"
+        git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK"
         "$EMSDK/emsdk" install "$EMSDK_VERSION"
         "$EMSDK/emsdk" activate "$EMSDK_VERSION"
         echo "$EMSDK/upstream/emscripten" >> "$GITHUB_PATH"
