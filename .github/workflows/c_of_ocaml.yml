@@ -146,6 +146,8 @@ jobs:
         run: |
           opam exec -- tools/c_of_ocaml_tests.sh \
             $(ls compiler/tests-c/{tailcalls,marshal,gc}/*.ml | grep -v cps_jump0)
+      - name: the GC with backtraces recorded
+        run: OCAMLC_FLAGS=-g opam exec -- tools/c_of_ocaml_tests.sh compiler/tests-c/gc/backtrace_exn.ml
       - name: tail calls without wasm tail calls, deep recursions in CPS
         run: |
           TAIL_CALLS=no COOC_FLAGS='--effects=double-translation --cps-stack' \

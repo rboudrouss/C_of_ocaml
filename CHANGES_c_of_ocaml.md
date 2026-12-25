@@ -25,6 +25,10 @@
   the overwritten value while the major GC was sweeping, before it marks,
   which corrupted the heap (a `Hashtbl` of 300 000 entries crashed or lost
   entries, depending on the size of the minor heap).
+- Fix: with OCaml 5, the exception of the last backtrace was not updated
+  by the minor GC, which corrupted the heap of a program compiled with
+  `-g`, recording backtraces and linked with `threads` (ocaml-lsp crashed
+  on large files), and lost the backtrace of exceptions raised again.
 - Fix: the reentry of the toplevel loops passed the exception of a handler
   of the loop on its normal exit, where it is unbound ("unbound variable"
   in a plugin compiled with `--cps-stack`).

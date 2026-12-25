@@ -1805,7 +1805,11 @@ void camlc_backtrace_raise(value exn, const struct camlc_location *loc,
 {
   if (exn != Caml_state->backtrace_last_exn || !reraise) {
     Caml_state->backtrace_pos = 0;
+#if OCAML_VERSION_MAJOR >= 5
+    caml_modify_generational_global_root(&Caml_state->backtrace_last_exn, exn);
+#else
     Caml_state->backtrace_last_exn = exn;
+#endif
   }
   camlc_backtrace_add(loc);
 }
