@@ -3810,7 +3810,7 @@ CAMLprim value caml_dynlink_close_lib(value handle)
 
 CAMLprim value caml_dynlink_lookup_symbol(value handle, value symbolname)
 {
-  void *s = dlsym(Handle_val(handle), String_val(symbolname));
+  void *s = caml_dlsym(Handle_val(handle), String_val(symbolname));
   if (s == NULL) return Val_unit;
   return camlc_handle(s);
 }

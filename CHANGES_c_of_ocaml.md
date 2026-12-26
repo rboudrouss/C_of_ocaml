@@ -2,6 +2,13 @@
 
 (Those of js_of_ocaml are in [CHANGES.md](CHANGES.md).)
 
+## Unreleased
+
+- Fix: `caml_dynlink_lookup_symbol` looks up the primitives of the libraries
+  the bytecode loads with `caml_dlsym`, as OCaml's, and not with `dlsym`: a
+  host adapting the primitives there (their C signatures, in wasm) missed
+  those.
+
 ## 0.2.0 (2026-12-26)
 
 Based on the same commit of js_of_ocaml as 0.1.0.
