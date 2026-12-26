@@ -3760,18 +3760,47 @@ CAMLprim value caml_realloc_global(value size)
   return Val_unit;
 }
 
+/* The primitives of #trace work on the frame of their caller, which must be
+   bytecode: the interpreter pushed its environment and a code pointer. */
+#ifdef CAMLC_INTERPRETER
+static void camlc_check_called_by_bytecode(const char *what)
+{
+  value *sp = Bytecode_sp;
+  if (sp + 1 >= Bytecode_stack_high || Is_long(sp[1]) ||
+      camlc_find_debug_events((code_t)sp[1]) == NULL)
+    camlc_unsupported(what);
+}
+#endif
+
 CAMLprim value caml_get_current_environment(value unit)
 {
   (void)unit;
+#ifdef CAMLC_INTERPRETER
+  camlc_check_called_by_bytecode("Meta.get_current_environment");
+  return *Bytecode_sp;
+#else
   camlc_unsupported("Meta.get_current_environment");
   return Val_unit;
+#endif
 }
 
+/* (as in meta.c) */
 CAMLprim value caml_invoke_traced_function(value codeptr, value env,
                                            value arg)
 {
+#ifdef CAMLC_INTERPRETER
+  value *sp;
+  camlc_check_called_by_bytecode("Meta.invoke_traced_function");
+  sp = Bytecode_sp -= 4;
+  for (int i = 0; i < 7; i++) sp[i] = sp[i + 4];
+  sp[7] = (value)Nativeint_val(codeptr);
+  sp[8] = env;
+  sp[9] = Val_int(0);
+  sp[10] = arg;
+#else
   (void)codeptr; (void)env; (void)arg;
   camlc_unsupported("Meta.invoke_traced_function");
+#endif
   return Val_unit;
 }
 

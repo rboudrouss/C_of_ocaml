@@ -8,6 +8,8 @@
   bytecode, located by the debug events of the code it loads, and
   `Printexc.get_callstack` gives them. Only the frames of the compiled code
   were in the backtraces.
+- With `-DCAMLC_INTERPRETER`, the primitives of the toplevel's `#trace`
+  work when the modules `Trace` and `Topmain` are bytecode as well.
 - Fix: `caml_dynlink_lookup_symbol` looks up the primitives of the libraries
   the bytecode loads with `caml_dlsym`, as OCaml's, and not with `dlsym`: a
   host adapting the primitives there (their C signatures, in wasm) missed
