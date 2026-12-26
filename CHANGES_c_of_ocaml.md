@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- With `-DCAMLC_INTERPRETER`, the backtraces go through the frames of the
+  bytecode, located by the debug events of the code it loads, and
+  `Printexc.get_callstack` gives them. Only the frames of the compiled code
+  were in the backtraces.
 - Fix: `caml_dynlink_lookup_symbol` looks up the primitives of the libraries
   the bytecode loads with `caml_dlsym`, as OCaml's, and not with `dlsym`: a
   host adapting the primitives there (their C signatures, in wasm) missed

@@ -1773,9 +1773,23 @@ CAMLexport void caml_iterate_named_values(caml_named_action f)
 
    A backtrace slot is a pointer to the location (struct camlc_location)
    of a raise or of a call that an exception went through, generated with
-   the code (c_of_ocaml --debug-info). */
+   the code (c_of_ocaml --debug-info). With CAMLC_INTERPRETER, it may be a
+   code pointer of the bytecode, whose second bit is set, looked up in the
+   debug events of the loaded code. */
 
 #include <caml/backtrace_prim.h>
+
+#ifdef CAMLC_INTERPRETER
+#include <caml/instruct.h>
+#include <caml/fix_code.h>
+#if OCAML_VERSION_MAJOR >= 5
+#include <caml/fiber.h>
+#endif
+
+#define Bytecode_slot(pc) ((backtrace_slot)((uintnat)(pc) | 2))
+#define Is_bytecode_slot(slot) (((uintnat)(slot) & 2) != 0)
+#define Pc_slot(slot) ((code_t)((uintnat)(slot) & ~(uintnat)2))
+#endif
 
 int caml_alloc_backtrace_buffer(void)
 {
@@ -1790,19 +1804,20 @@ void caml_free_backtrace_buffer(backtrace_slot *backtrace_buffer)
   if (backtrace_buffer != NULL) caml_stat_free(backtrace_buffer);
 }
 
-static void camlc_backtrace_add(const struct camlc_location *loc)
+static void camlc_backtrace_add(backtrace_slot slot)
 {
   if (Caml_state->backtrace_buffer == NULL &&
       caml_alloc_backtrace_buffer() == -1)
     return;
   if (Caml_state->backtrace_pos >= BACKTRACE_BUFFER_SIZE) return;
-  Caml_state->backtrace_buffer[Caml_state->backtrace_pos++] =
-      (backtrace_slot)loc;
+  Caml_state->backtrace_buffer[Caml_state->backtrace_pos++] = slot;
 }
 
-void camlc_backtrace_raise(value exn, const struct camlc_location *loc,
-                           int reraise)
+static _Thread_local uintnat camlc_backtrace_raises;
+
+static void camlc_backtrace_start(value exn, int reraise)
 {
+  camlc_backtrace_raises++;
   if (exn != Caml_state->backtrace_last_exn || !reraise) {
     Caml_state->backtrace_pos = 0;
 #if OCAML_VERSION_MAJOR >= 5
@@ -1811,12 +1826,18 @@ void camlc_backtrace_raise(value exn, const struct camlc_location *loc,
     Caml_state->backtrace_last_exn = exn;
 #endif
   }
-  camlc_backtrace_add(loc);
+}
+
+void camlc_backtrace_raise(value exn, const struct camlc_location *loc,
+                           int reraise)
+{
+  camlc_backtrace_start(exn, reraise);
+  camlc_backtrace_add((backtrace_slot)loc);
 }
 
 void camlc_backtrace_call(const struct camlc_location *loc)
 {
-  camlc_backtrace_add(loc);
+  camlc_backtrace_add((backtrace_slot)loc);
 }
 
 int caml_debug_info_available(void) { return 1; }
@@ -1834,9 +1855,19 @@ debuginfo caml_debuginfo_next(debuginfo dbg)
   return NULL;
 }
 
+#ifdef CAMLC_INTERPRETER
+static void camlc_bytecode_location(code_t pc, struct caml_loc_info *li);
+#endif
+
 void caml_debuginfo_location(debuginfo dbg, struct caml_loc_info *li)
 {
   const struct camlc_location *loc = dbg;
+#ifdef CAMLC_INTERPRETER
+  if (Is_bytecode_slot(dbg)) {
+    camlc_bytecode_location(Pc_slot(dbg), li);
+    return;
+  }
+#endif
   li->loc_valid = 1;
   li->loc_is_raise = loc->is_raise;
   li->loc_filename = (char *)loc->filename;
@@ -1862,7 +1893,298 @@ size_t caml_get_callstack(size_t max_slots, backtrace_slot **buffer_p,
   (void)max_slots; (void)buffer_p; (void)alloc_size_p; (void)alloc_idx;
   return 0;
 }
+#elif !defined(CAMLC_INTERPRETER)
+intnat caml_collect_current_callstack(value **ptrace, intnat *plen,
+                                      intnat max_frames, int alloc_idx)
+{
+  (void)ptrace; (void)plen; (void)max_frames; (void)alloc_idx;
+  return 0;
+}
+#endif
 
+#ifdef CAMLC_INTERPRETER
+
+struct camlc_event {
+  code_t pc;
+  char *filename;
+  char *defname;
+  int start_lnum, start_chr;
+  int end_lnum, end_chr;
+  int end_offset;
+};
+
+struct camlc_debug_events {
+  code_t start, end;
+  mlsize_t count;
+  struct camlc_event *events;
+  struct camlc_debug_events *next;
+};
+
+static struct camlc_debug_events *camlc_debug_events;
+
+static struct camlc_debug_events *camlc_find_debug_events(code_t pc)
+{
+  for (struct camlc_debug_events *d = camlc_debug_events; d != NULL;
+       d = d->next)
+    if (pc >= d->start && pc < d->end) return d;
+  return NULL;
+}
+
+static int camlc_compare_events(const void *a, const void *b)
+{
+  const struct camlc_event *x = a, *y = b;
+  if (x->pc != y->pc) return x->pc < y->pc ? -1 : 1;
+  if (x->start_lnum != y->start_lnum)
+    return x->start_lnum < y->start_lnum ? -1 : 1;
+  if (x->start_chr != y->start_chr)
+    return x->start_chr < y->start_chr ? -1 : 1;
+  return (x->end_offset > y->end_offset) - (x->end_offset < y->end_offset);
+}
+
+/* The fields of Instruct.debug_event, Location.t and Lexing.position */
+enum { EVENT_POS = 0, EVENT_LOC = 2, EVENT_DEFNAME = 4 };
+enum { LOC_START = 0, LOC_END = 1 };
+enum { POS_FNAME = 0, POS_LNUM = 1, POS_BOL = 2, POS_CNUM = 3 };
+
+/* (no allocation in the heap: the values are not roots) */
+static void camlc_read_event(struct camlc_event *e, code_t code, value ev)
+{
+  value start = Field(Field(ev, EVENT_LOC), LOC_START);
+  value end = Field(Field(ev, EVENT_LOC), LOC_END);
+  value defname = Field(ev, EVENT_DEFNAME);
+  e->pc = (code_t)((char *)code + Long_val(Field(ev, EVENT_POS)));
+  e->filename = caml_stat_strdup(String_val(Field(start, POS_FNAME)));
+  e->defname = caml_stat_strdup(
+      Is_block(defname) && Tag_val(defname) == String_tag
+          ? String_val(defname)
+          : "<old bytecode>");
+  e->start_lnum = Int_val(Field(start, POS_LNUM));
+  e->start_chr =
+      Int_val(Field(start, POS_CNUM)) - Int_val(Field(start, POS_BOL));
+  e->end_lnum = Int_val(Field(end, POS_LNUM));
+  e->end_chr = Int_val(Field(end, POS_CNUM)) - Int_val(Field(end, POS_BOL));
+  e->end_offset =
+      Int_val(Field(end, POS_CNUM)) - Int_val(Field(start, POS_BOL));
+}
+
+value caml_add_debug_info(code_t code_start, value code_size,
+                          value events_heap)
+{
+  struct camlc_debug_events *d = caml_stat_alloc(sizeof(*d));
+  mlsize_t count = 0;
+  d->start = code_start;
+  d->end = (code_t)((char *)code_start + Long_val(code_size));
+  d->events = NULL;
+  if (Is_block(events_heap)) {
+    for (mlsize_t i = 0; i < Wosize_val(events_heap); i++)
+      for (value l = Field(events_heap, i); Is_block(l); l = Field(l, 1))
+        count++;
+    if (count > 0) d->events = caml_stat_alloc(count * sizeof(*d->events));
+    count = 0;
+    for (mlsize_t i = 0; i < Wosize_val(events_heap); i++)
+      for (value l = Field(events_heap, i); Is_block(l); l = Field(l, 1))
+        camlc_read_event(&d->events[count++], code_start, Field(l, 0));
+    if (count > 0)
+      qsort(d->events, count, sizeof(*d->events), camlc_compare_events);
+  }
+  d->count = count;
+  d->next = camlc_debug_events;
+  camlc_debug_events = d;
+  return Val_unit;
+}
+
+value caml_remove_debug_info(code_t start)
+{
+  for (struct camlc_debug_events **p = &camlc_debug_events; *p != NULL;
+       p = &(*p)->next) {
+    struct camlc_debug_events *d = *p;
+    if (d->start != start) continue;
+    *p = d->next;
+    for (mlsize_t i = 0; i < d->count; i++) {
+      caml_stat_free(d->events[i].filename);
+      caml_stat_free(d->events[i].defname);
+    }
+    caml_stat_free(d->events);
+    caml_stat_free(d);
+    break;
+  }
+  return Val_unit;
+}
+
+/* The event at [pc], or just after: ocamlc may move an event past a PUSH */
+static struct camlc_event *camlc_find_event(struct camlc_debug_events *d,
+                                            code_t pc)
+{
+  mlsize_t low = 0, high = d->count;
+  while (low < high) {
+    mlsize_t m = low + (high - low) / 2;
+    if (d->events[m].pc < pc) low = m + 1; else high = m;
+  }
+  if (low < d->count && d->events[low].pc <= pc + 1) return &d->events[low];
+  return NULL;
+}
+
+static void camlc_bytecode_location(code_t pc, struct caml_loc_info *li)
+{
+  struct camlc_debug_events *d = camlc_find_debug_events(pc);
+  struct camlc_event *e = d == NULL ? NULL : camlc_find_event(d, pc);
+  li->loc_valid = e != NULL;
+  li->loc_is_raise = d != NULL && (caml_is_instruction(*pc, RAISE) ||
+                                   caml_is_instruction(*pc, RERAISE));
+  li->loc_is_inlined = 0;
+  if (e == NULL) return;
+  li->loc_filename = e->filename;
+  li->loc_defname = e->defname;
+#if CAMLC_OCAML_AT_LEAST(5, 2)
+  li->loc_start_lnum = e->start_lnum;
+  li->loc_start_chr = e->start_chr;
+  li->loc_end_lnum = e->end_lnum;
+  li->loc_end_chr = e->end_chr;
+  li->loc_end_offset = e->end_offset;
+#else
+  li->loc_lnum = e->start_lnum;
+  li->loc_startchr = e->start_chr;
+  li->loc_endchr = e->end_offset;
+#endif
+}
+
+/* The words of the bytecode's stack below the innermost run of the interpreter */
+static _Thread_local intnat camlc_outer_frames;
+
+#if OCAML_VERSION_MAJOR >= 5
+#define Bytecode_sp (Caml_state->current_stack->sp)
+#define Bytecode_stack_high Stack_high(Caml_state->current_stack)
+#else
+#define Bytecode_sp (Caml_state->extern_sp)
+#define Bytecode_stack_high (Caml_state->stack_high)
+#endif
+
+void caml_stash_backtrace(value exn, value *sp, int reraise)
+{
+  value *bottom = Bytecode_stack_high - camlc_outer_frames, *trap;
+#if OCAML_VERSION_MAJOR >= 5
+  if (Stack_parent(Caml_state->current_stack) != NULL)
+    bottom = Bytecode_stack_high;
+  trap = Bytecode_stack_high + Caml_state->trap_sp_off;
+#else
+  trap = Caml_state->trapsp;
+#endif
+  if (trap < bottom) bottom = trap;
+  camlc_backtrace_start(exn, reraise);
+  for (; sp < bottom && Caml_state->backtrace_pos < BACKTRACE_BUFFER_SIZE;
+       sp++)
+    if (Is_block(*sp) && camlc_find_debug_events((code_t)*sp) != NULL)
+      camlc_backtrace_add(Bytecode_slot(*sp));
+}
+
+struct camlc_frames {
+  value *sp, *high, *trap;
+#if OCAML_VERSION_MAJOR >= 5
+  struct stack_info *parent;
+#endif
+};
+
+static code_t camlc_next_frame(struct camlc_frames *f)
+{
+  for (;;) {
+    while (f->sp < f->high) {
+      value *p = f->sp++;
+      if (Is_long(*p)) continue;
+      if (p == (value *)&Trap_pc(f->trap)) {
+#if OCAML_VERSION_MAJOR >= 5
+        f->trap = f->high + Long_val(Trap_link(f->trap));
+#else
+        f->trap += Long_val(Trap_link_offset(f->trap));
+#endif
+        continue;
+      }
+      if (camlc_find_debug_events((code_t)*p) != NULL) return (code_t)*p;
+    }
+#if OCAML_VERSION_MAJOR >= 5
+    if (f->parent != NULL) {
+      f->sp = f->parent->sp;
+      f->high = Stack_high(f->parent);
+      f->trap = f->high + Long_val(f->sp[0]);
+      f->parent = Stack_parent(f->parent);
+      continue;
+    }
+#endif
+    return NULL;
+  }
+}
+
+#if OCAML_VERSION_MAJOR >= 5
+static value camlc_bytecode_callstack(struct camlc_frames frames, intnat max)
+{
+  CAMLparam0();
+  CAMLlocal1(res);
+  backtrace_slot *slots = NULL;
+  intnat count = 0, size = 0;
+  code_t pc;
+  while (count < max && (pc = camlc_next_frame(&frames)) != NULL) {
+    if (count == size) {
+      size = size == 0 ? 16 : 2 * size;
+      slots = caml_stat_resize(slots, size * sizeof(*slots));
+    }
+    slots[count++] = Bytecode_slot(pc);
+  }
+  res = caml_alloc(count, 0);
+  for (intnat i = 0; i < count; i++)
+    caml_initialize(&Field(res, i), Val_backtrace_slot(slots[i]));
+  caml_stat_free(slots);
+  CAMLreturn(res);
+}
+
+CAMLprim value caml_get_current_callstack(value max_frames)
+{
+  struct stack_info *stack = Caml_state->current_stack;
+  struct camlc_frames frames = {
+    stack->sp, Stack_high(stack), Stack_high(stack) + Caml_state->trap_sp_off,
+    Stack_parent(stack) };
+  return camlc_bytecode_callstack(frames, Long_val(max_frames));
+}
+
+/* (the stack of a continuation of compiled code is a block, not a pointer) */
+CAMLprim value caml_get_continuation_callstack(value cont, value max_frames)
+{
+  CAMLparam1(cont);
+  CAMLlocal1(res);
+  struct stack_info *stack;
+  if (Is_block(Field(cont, 0)) || Ptr_val(Field(cont, 0)) == NULL)
+    CAMLreturn(Atom(0));
+  stack = Ptr_val(Field(cont, 0));
+  struct camlc_frames frames = {
+    stack->sp, Stack_high(stack), Stack_high(stack) + Long_val(stack->sp[0]),
+    Stack_parent(stack) };
+  res = camlc_bytecode_callstack(frames, Long_val(max_frames));
+  CAMLreturn(res);
+}
+#else
+intnat caml_collect_current_callstack(value **ptrace, intnat *plen,
+                                      intnat max_frames, int alloc_idx)
+{
+  struct camlc_frames frames = {
+    Caml_state->extern_sp, Caml_state->stack_high, Caml_state->trapsp };
+  intnat count = 0;
+  code_t pc;
+  (void)alloc_idx;
+  while (count < max_frames && (pc = camlc_next_frame(&frames)) != NULL) {
+    if (count == *plen) {
+      intnat len = *plen == 0 ? 32 : 2 * *plen;
+      value *trace = caml_stat_resize_noexc(*ptrace, len * sizeof(value));
+      if (trace == NULL) break;
+      *ptrace = trace;
+      *plen = len;
+    }
+    (*ptrace)[count++] = Val_backtrace_slot(Bytecode_slot(pc));
+  }
+  return count;
+}
+#endif
+
+#else
+
+#if OCAML_VERSION_MAJOR >= 5
 CAMLprim value caml_get_current_callstack(value max_frames)
 {
   (void)max_frames;
@@ -1874,16 +2196,8 @@ CAMLprim value caml_get_continuation_callstack(value cont, value max_frames)
   (void)cont; (void)max_frames;
   return Atom(0);
 }
-#else
-intnat caml_collect_current_callstack(value **ptrace, intnat *plen,
-                                      intnat max_frames, int alloc_idx)
-{
-  (void)ptrace; (void)plen; (void)max_frames; (void)alloc_idx;
-  return 0;
-}
 #endif
 
-/* Loading of bytecode (Dynlink, toplevel), not supported */
 value caml_add_debug_info(code_t code_start, value code_size,
                           value events_heap)
 {
@@ -1897,6 +2211,13 @@ value caml_remove_debug_info(code_t start)
   return Val_unit;
 }
 
+void caml_stash_backtrace(value exn, value *sp, int reraise)
+{
+  (void)exn; (void)sp; (void)reraise;
+}
+
+#endif
+
 void caml_init_debug_info(void) {}
 
 void caml_load_main_debug_info(void) {}
@@ -1906,11 +2227,6 @@ void caml_load_main_debug_info(void) {}
 struct ext_table caml_debug_info;
 
 CAMLexport char_os *caml_cds_file = NULL;
-
-void caml_stash_backtrace(value exn, value *sp, int reraise)
-{
-  (void)exn; (void)sp; (void)reraise;
-}
 
 #if OCAML_VERSION_MAJOR >= 5
 code_t caml_next_frame_pointer(value *stack_high, value **sp,
@@ -3574,6 +3890,16 @@ static void camlc_record_slots(value symbols)
   }
 }
 
+static value camlc_apply_from_bytecode(value f, int n, value *args)
+{
+  uintnat raises = camlc_backtrace_raises;
+  value res = caml_callbackN_exn(f, n, args);
+  if (Is_exception_result(res) && Caml_state->backtrace_active)
+    caml_stash_backtrace(Extract_exception(res), Bytecode_sp,
+                         camlc_backtrace_raises != raises);
+  return res;
+}
+
 static int camlc_interpreter_ready = 0;
 
 /* The table of the threaded code, the primitives */
@@ -3582,7 +3908,7 @@ static void camlc_init_interpreter(void)
   if (camlc_interpreter_ready) return;
   camlc_interpreter_ready = 1;
   caml_interprete(NULL, 0);
-  caml_compiled_apply_hook = caml_callbackN_exn;
+  caml_compiled_apply_hook = camlc_apply_from_bytecode;
   caml_ext_table_init(&caml_prim_table, 0x180);
   caml_ext_table_init(&caml_prim_name_table, 0x180);
   for (int i = 0; caml_builtin_cprim[i] != 0; i++) {
@@ -3626,6 +3952,7 @@ value camlc_apply_bytecode(value f, int n, value *args)
   CAMLparam1(f);
   CAMLlocal1(cont);
   value res;
+  intnat outer_frames = camlc_outer_frames;
   caml_domain_state *domain_state = Caml_state;
   intnat req = n + 3 + Stack_threshold_words;
   if (!camlc_callback_code_ready) {
@@ -3651,7 +3978,9 @@ value camlc_apply_bytecode(value f, int n, value *args)
   domain_state->current_stack->sp[n + 2] = Val_long(0);
   cont = camlc_clear_stack_parent(domain_state);
   caml_update_young_limit_after_c_call(domain_state);
+  camlc_outer_frames = Bytecode_stack_high - Bytecode_sp;
   res = caml_bytecode_interpreter(Code_val(f), 0, f, n - 1);
+  camlc_outer_frames = outer_frames;
   if (Is_exception_result(res)) domain_state->current_stack->sp += n + 3;
   camlc_restore_stack_parent(domain_state, cont);
   CAMLdrop;
@@ -3665,6 +3994,7 @@ static _Thread_local int camlc_callback_code_ready = 0;
 value camlc_apply_bytecode(value f, int n, value *args)
 {
   value res, *sp;
+  intnat outer_frames = camlc_outer_frames;
 #if OCAML_VERSION_MAJOR >= 5
   CAMLparam1(f);
   CAMLlocal1(cont);
@@ -3693,6 +4023,7 @@ value camlc_apply_bytecode(value f, int n, value *args)
   sp[n + 3] = f;
   camlc_callback_code[1] = n + 3;
   camlc_callback_code[3] = n;
+  camlc_outer_frames = Bytecode_stack_high - Bytecode_sp;
 #if OCAML_VERSION_MAJOR >= 5
   cont = camlc_clear_stack_parent(domain_state);
   res = caml_interprete(camlc_callback_code, sizeof(camlc_callback_code));
@@ -3703,6 +4034,7 @@ value camlc_apply_bytecode(value f, int n, value *args)
   res = caml_interprete(camlc_callback_code, sizeof(camlc_callback_code));
   if (Is_exception_result(res)) Caml_state->extern_sp += n + 4;
 #endif
+  camlc_outer_frames = outer_frames;
   return res;
 }
 #endif
