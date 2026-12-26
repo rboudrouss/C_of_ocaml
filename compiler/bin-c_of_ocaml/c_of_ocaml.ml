@@ -34,7 +34,7 @@ let memory () =
 
 (* The version of the opam release, changed when tagging one. ocaml-emcc runs
    --version only to check that the options before it are known *)
-let version = "0.1.0"
+let version = "0.2.0"
 
 (* The last commit of js_of_ocaml merged into this tree, as
    [git describe --tags --abbrev=8 $(git merge-base HEAD upstream/master)]
