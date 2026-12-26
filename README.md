@@ -290,36 +290,49 @@ compiles it to wasm and loads it to compile bytecode while it runs (ocaml-emcc's
 
 ## Limitations
 
-- Without the interpreter in the host (see [Bytecode](#bytecode)), bytecode
-  cannot be loaded, only plugins compiled ahead of time.
-- Whole programs only, apart from plugins. There is no separate compilation.
-- Without JSPI or `--cps-stack`, recursion depth is limited by the stack of
-  the wasm engine (about 1 MB in V8), some tens of thousands of non-tail
-  calls. Exhausting it raises a JavaScript `RangeError` rather than
-  `Stack_overflow`. ocaml-emcc runs programs under node in a worker thread
-  with a large stack to work around this.
-- With JSPI or `--cps-stack`, only recursions through functions making several
-  calls each, or through callbacks from C, are limited. With `--cps-stack`,
-  so are those through functions with unboxed arguments or results.
-- With JSPI, the program is asynchronous and `main` returns a promise settled
-  when the program ends. JSPI is in Chrome and Edge since version 137, is
-  announced for Firefox 153, needs `--experimental-wasm-jspi` with node 24 and
-  is not in Safari.
-- Effects cannot be performed across a callback from C. They raise
-  `Effect.Unhandled`, as with js_of_ocaml. `Effect.Deep.get_callstack` and
-  `Printexc.get_callstack` return empty stacks.
-- Threads and domains need a runtime built with pthreads. Threads other than
-  the main one have a smaller shadow stack (1M words, set with
-  `-DCAMLC_THREAD_STACK_WORDS=` when compiling `camlc_runtime.c`).
-- With emscripten, a program which loads plugins and is linked with JSPI
-  cannot start threads or domains once it has loaded one, because emscripten
-  loads the plugins in the new thread asynchronously, outside a context which
-  can suspend.
-- The exceptions raised by signal handlers, finalisers and `Gc.Memprof`
-  callbacks are raised at the next poll or call to a C function which may
-  raise, not at the allocation which ran them.
-- An allocation whose result is unused is removed, even under
-  `Sys.opaque_identity`, which the bytecode does not keep.
+- **Whole programs.** A program is compiled with all its modules at once,
+  there is no separate compilation. Code loaded at run time must be a
+  plugin compiled ahead of time, or bytecode run by the interpreter of
+  libcamlrun if the host links it (see [Bytecode](#bytecode)).
+- **Recursion depth.** The compiled functions recurse on the stack of the
+  wasm engine, about 1 MB on the main thread of a browser and 500 KB in a
+  worker, that is around ten thousand nested calls. Going deeper raises a
+  JavaScript `RangeError`, which OCaml code cannot catch as
+  `Stack_overflow`. ocaml-emcc gives programs a 1 GB stack under node. In
+  browsers, two options let a recursion go on until memory runs out:
+  - with JSPI, the host continues it on new stacks of the engine (see
+    [Segmented stack](#segmented-stack)). Chrome and Edge 137, Firefox 153,
+    Safari 27 and node 25 have JSPI (node 24 with
+    `--experimental-wasm-jspi`). The program is then asynchronous: `main`
+    returns a promise, settled when the program ends.
+  - with `--cps-stack`, it continues in CPS on the heap, in every engine,
+    with a synchronous `main`, but the code is larger (see [CPS
+    stack](#cps-stack)).
+
+  Both leave on the stack of the engine the recursions through callbacks
+  from C, and the tree recursions (functions making several recursive
+  calls, like `fib`), whose depth is usually small. `--cps-stack` also
+  leaves there those through functions with unboxed arguments or results.
+  Threads other than the one which starts the program do not get new
+  stacks.
+- **Effects** cannot be performed across a callback from C. They raise
+  `Effect.Unhandled`, as with js_of_ocaml.
+- **Call stacks.** `Printexc.get_callstack` and `Effect.Deep.get_callstack`
+  return empty stacks. The backtraces of exceptions work (see
+  [Backtraces](#backtraces)).
+- **Threads and domains** need an OCaml runtime built with pthreads. Threads
+  other than the main one have a shadow stack of 1M words, which limits
+  their recursions (set with `-DCAMLC_THREAD_STACK_WORDS=` when compiling
+  `camlc_runtime.c`).
+- **Plugins, threads and JSPI under emscripten.** emscripten loads in a
+  new thread the plugins already loaded, asynchronously, which fails
+  outside a context which can suspend. A host linked with JSPI must load
+  them synchronously in the other threads, as ocaml-emcc does.
+- **Asynchronous exceptions.** An exception raised by a signal handler, a
+  finaliser or a `Gc.Memprof` callback is raised at the next poll or call
+  to a C function which may raise, not at the allocation which ran it.
+- **`Sys.opaque_identity`** is lost in the bytecode, so an allocation whose
+  result is unused is removed even under it.
 
 ## Design
 
@@ -480,8 +493,8 @@ the current stack.
 No new segment is started in a callback from C, where JavaScript may be on
 the stack and JSPI cannot suspend, nor in threads other than the one which
 starts the program (pthreads run in workers which are not in such a context).
-Without JSPI the limit is that of the shadow stack, and node runs compiled
-programs in a worker thread with a large stack.
+Without JSPI the limit is that of the shadow stack, and ocaml-emcc runs
+compiled programs under node on a large stack.
 
 The C stack of emscripten (`__stack_pointer` in the linear memory, sized by
 `-sSTACK_SIZE`) is separate from the stack of the engine. The generated
